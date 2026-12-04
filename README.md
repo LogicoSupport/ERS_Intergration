@@ -1,3 +1,4 @@
+<<<<<<< Updated upstream
 # ERS Fiscalisation API
 
 Middleware between our invoicing systems (EMA and Macmobile) and the Eswatini Revenue Service (ERS) Sales Data Controller (SDC).
@@ -337,3 +338,199 @@ Restart outside business hours where possible: a request in flight during a rest
 - Rate limiting on the API.
 - Confirmed SDC lookup for Pending recovery (see the note under Pending invoices and recovery).
 - Offline invoicing. ERS likely does not allow invoices without an SDC. This is a business decision.
+=======
+# Admin UI backend: setup and small edits to existing files
+
+## 0. Files
+Copy into the project:
+- `Models/AdminModels.cs` -> `Models/`
+- `Services/AdminAuth.cs`, `AdminService.cs`, `RuntimeSettings.cs`, `EmailAddressParser.cs` -> `Services/`
+- `Services/InvoiceEmailService.cs` -> **replaces** the existing file (adds: recipient override, `NoAddress`, skip-if-cancelled)
+- `Controllers/AdminController.cs` -> your controllers folder
+- `Sql/01_admin_tables.sql` -> run it once in pgAdmin/psql against the fiscal database
+
+NuGet (use the version that matches your target framework, e.g. `--version 8.*` on .NET 8):
+```
+dotnet add package Microsoft.AspNetCore.Authentication.JwtBearer
+dotnet add package Novell.Directory.Ldap.NETStandard
+```
+
+## 1. Enum and entity
+```csharp
+public enum EmailStatus { Pending = 0, Sent = 1, Failed = 2, GaveUp = 3, Skipped = 4, NoAddress = 5 }   // add NoAddress
+
+// EmailOutbox
+public string? OverrideToAddress { get; set; }   // set from the admin UI; wins over the SAP address
+```
+
+## 2. FiscalDbContext (no migration needed, the SQL script already created the tables)
+```csharp
+public DbSet<AppSetting> AppSettings => Set<AppSetting>();
+public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
+
+// in OnModelCreating
+modelBuilder.Entity<AppSetting>(e => { e.ToTable("AppSetting"); e.HasKey(x => x.Key); e.Property(x => x.Key).HasMaxLength(100); });
+modelBuilder.Entity<AuditLog>(e => { e.ToTable("AuditLog"); e.HasIndex(x => x.At); });
+```
+If you scaffold DB-first instead, scaffold these two tables and the new column; names match the SQL.
+
+## 3. FiscalisationService: add next to RecoverPendingAsync
+It must live in this class because it shares the static `SdcLock`.
+```csharp
+/// <summary>Admin "re-check with SDC" for one Pending row (RecoverPendingAsync sweeps up to 50).</summary>
+public async Task<(FiscalInvoice? Row, string Outcome)> RecoverOneAsync(long id, CancellationToken ct)
+{
+    var row = await _db.FiscalInvoices.FirstOrDefaultAsync(f => f.Id == id && f.Status == FiscalStatus.Pending, ct);
+    if (row is null) return (null, "NotPending");
+
+    await SdcLock.WaitAsync(ct);
+    try
+    {
+        var (status, body) = await _sdc.LookupAsync(row.RequestId);
+        if (status == SdcLookup.Unavailable) return (row, "Unavailable");
+
+        if (status == SdcLookup.Found)
+        {
+            try { ApplyResponse(row, body!); }
+            catch (Exception ex)
+            {
+                // The SDC may have signed it: a human must look, and nothing may resend it
+                row.ErrorMessage = "Recovery could not read SDC response: " + ex.Message;
+                row.ResponseJson = body;
+                row.Status = FiscalStatus.NeedsReview;
+            }
+        }
+        else // NotFound: the SDC never received it
+        {
+            row.Status = FiscalStatus.Failed;
+            row.ErrorMessage = "Recovered: SDC has no record of this RequestId. Safe to resend.";
+            if (row.DocType == FiscalDocType.NormalSale) row.NextAttemptAt = DateTime.UtcNow;
+        }
+
+        row.UpdatedAt = DateTime.UtcNow;
+        await _db.SaveChangesAsync(ct);
+        return (row, row.Status.ToString());
+    }
+    catch (DbUpdateConcurrencyException)
+    {
+        _db.Entry(row).State = EntityState.Detached;
+        return (row, "Conflict");
+    }
+    finally { SdcLock.Release(); }
+}
+```
+
+## 4. Workers: heartbeat + pause (two extra lines each)
+`AutoPushWorker`, inside the `try` right after `using var scope = ...`:
+```csharp
+var rt = scope.ServiceProvider.GetRequiredService<RuntimeSettings>();
+await rt.TouchAsync("autopush", ct);
+if (await rt.IsTrueAsync(RuntimeSettings.AutoPushPaused, ct)) continue;
+```
+`InvoiceEmailWorker`, same place:
+```csharp
+var rt = scope.ServiceProvider.GetRequiredService<RuntimeSettings>();
+await rt.TouchAsync("email", ct);
+if (await rt.IsTrueAsync(RuntimeSettings.EmailPaused, ct)) continue;
+```
+The heartbeat is written even while paused, so the UI can tell "paused" from "dead".
+Note: a worker that is disabled in appsettings (`Enabled: false`) exits at startup and never writes a heartbeat; the UI shows it as "off".
+
+## 4b. Program.cs
+```csharp
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+using System.Text;
+
+// --- Admin UI: LDAP sign-in + JWT ---
+builder.Services.Configure<LdapOptions>(builder.Configuration.GetSection("Ldap"));
+builder.Services.Configure<JwtOptions>(builder.Configuration.GetSection("Jwt"));
+builder.Services.AddSingleton<LdapAuthService>();
+builder.Services.AddSingleton<TokenService>();
+builder.Services.AddScoped<RuntimeSettings>();
+builder.Services.AddScoped<AdminService>();
+
+var jwt = builder.Configuration.GetSection("Jwt").Get<JwtOptions>() ?? new JwtOptions();
+if (jwt.Key.Length < 32)
+    throw new InvalidOperationException("Jwt:Key must be at least 32 characters (set it in user-secrets or an environment variable).");
+
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(o =>
+    {
+        o.MapInboundClaims = false;
+        o.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true, ValidIssuer = jwt.Issuer,
+            ValidateAudience = true, ValidAudience = jwt.Audience,
+            ValidateIssuerSigningKey = true, IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwt.Key)),
+            ValidateLifetime = true, ClockSkew = TimeSpan.FromMinutes(1),
+            NameClaimType = "name"
+        };
+    });
+builder.Services.AddAuthorization();
+
+var origins = builder.Configuration.GetSection("Admin:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>();
+builder.Services.AddCors(o => o.AddPolicy("Admin", p => p.WithOrigins(origins).AllowAnyHeader().AllowAnyMethod()));
+```
+Pipeline (before `app.MapControllers()`, in this order):
+```csharp
+// Chrome asks permission before a public web page may call a private IP (10.x); say yes for the allowed origins
+app.Use(async (ctx, next) =>
+{
+    if (ctx.Request.Headers.ContainsKey("Access-Control-Request-Private-Network"))
+        ctx.Response.Headers["Access-Control-Allow-Private-Network"] = "true";
+    await next();
+});
+app.UseCors("Admin");
+app.UseAuthentication();
+app.UseAuthorization();
+```
+The existing `/api/fiscal/*` endpoints are untouched: they still use `ApiKeyFilter` and have no `[Authorize]`.
+
+## 5. appsettings.json (values below are placeholders)
+```json
+"Ldap": {
+  "Host": "dc01.yourdomain.local",
+  "Port": 636,
+  "UseSsl": true,
+  "UpnSuffix": "yourdomain.local",
+  "SearchBase": "DC=yourdomain,DC=local",
+  "RequiredGroupDn": "CN=ERS-Admins,OU=Groups,DC=yourdomain,DC=local",
+  "SkipCertificateValidation": false
+},
+"Jwt": { "Key": "", "Issuer": "ERS_Intergration", "Audience": "ers-admin-ui", "ExpiryMinutes": 480 },
+"Admin": { "AllowedOrigins": [ "https://your-ui-origin" ] }
+```
+- Put `Jwt:Key` in user-secrets or an environment variable (`Jwt__Key`), 32+ random characters.
+- Create the AD group (e.g. `ERS-Admins`) and add the people who may use the UI. Nobody gets in without it.
+- Linux must trust the DC's LDAPS certificate: copy your internal CA `.crt` to `/usr/local/share/ca-certificates/` and run `sudo update-ca-certificates` (you already did this for nginx). `SkipCertificateValidation` is only a stop-gap.
+- Port 389 with `UseSsl: false` sends passwords in clear text. Keep 636.
+
+## 6. Quick test
+```
+curl -k -X POST https://10.0.17.65/api/admin/auth/login -H "Content-Type: application/json" \
+     -d '{"username":"yourname","password":"..."}'
+curl -k https://10.0.17.65/api/admin/dashboard -H "Authorization: Bearer <token>"
+```
+
+## 7. Endpoints
+| Method | Path | Purpose |
+|---|---|---|
+| POST | /api/admin/auth/login | `{username,password}` -> `{token,expiresUtc,user}` |
+| GET | /api/admin/auth/me | current user |
+| GET | /api/admin/dashboard | counts per status, worker state, test-mode info |
+| PUT | /api/admin/controls | `{autoPushPaused?, emailPaused?}` |
+| GET | /api/admin/invoices | `status, docType, q, from, to, page, pageSize` |
+| GET | /api/admin/invoices/{id} | detail incl. request/response JSON, journal, QR |
+| POST | /api/admin/invoices/{id}/retry | Failed/NeedsReview -> Queued |
+| POST | /api/admin/invoices/{id}/skip | `{reason}` |
+| POST | /api/admin/invoices/{id}/recheck | Pending: ask the SDC now |
+| GET | /api/admin/emails | `status, q, page, pageSize` |
+| GET | /api/admin/emails/{id} | detail |
+| POST | /api/admin/emails/{id}/resend | `{toAddress?, clearOverride?, confirmSent?}` |
+| POST | /api/admin/emails/resend-bulk | `{ids:[...]}` (Failed/GaveUp/NoAddress only) |
+| GET | /api/admin/audit | who did what |
+
+Every action returns `{status, message, data}`; show `message` to the user. Invoices and emails carry server-computed
+flags (`canRetry`, `canSkip`, `canRecheck`, `canResend`) and a plain-English `hint`, so the UI only has to obey them.
+>>>>>>> Stashed changes

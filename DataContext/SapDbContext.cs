@@ -18,6 +18,7 @@ public partial class SapDbContext : DbContext
 
     public virtual DbSet<Ousr> Ousrs { get; set; }
 
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.UseCollation("SQL_Latin1_General_CP850_CI_AS");

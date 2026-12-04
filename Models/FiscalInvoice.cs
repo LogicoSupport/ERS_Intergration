@@ -1,6 +1,14 @@
 ﻿namespace ERS_Intergration.Models
 {
-    public enum FiscalStatus { Pending, Signed, Failed }
+    public enum FiscalStatus
+    {
+        Pending,      // Sent to the SDC but no answer yet (timeout, dropped connection). It may already be signed, so never resend; PendingRecoveryWorker checks the SDC first.
+        Signed,       // The SDC signed it; QR and journal are stored. Final.
+        Failed,       // The SDC refused it, or confirmed it never received it. Safe to resend; auto-push retries with backoff.
+        Queued,       // Found by auto-push and waiting for its settle delay or its turn to be sent.
+        Skipped,      // Cancelled in SAP before it was sent, so never fiscalised. Final.
+        NeedsReview   // Auto-push gave up (max attempts, or bad data such as a missing tax label). A person must look at it.
+    }
 
     // Only NormalSale is used today; the others avoid a migration later
     public enum FiscalDocType { NormalSale, NormalRefund, Cancellation, DebitNote, CreditNote }
@@ -41,5 +49,8 @@
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
         public uint Version { get; set; }
+
+        public DateTime ? NextAttemptAt { get; set; }
+        public string? ErrorCode { get; set; }   // SDC error code (if any) for easier querying
     }
 }

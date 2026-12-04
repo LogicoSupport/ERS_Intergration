@@ -1,7 +1,8 @@
 ﻿using ERS_Intergration.DataContext;
+using ERS_Intergration.Models;
 using ERS_Intergration.Models.Dtos;
-using Microsoft.IdentityModel.Tokens;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
 
 namespace ERS_Intergration.Services
 {
@@ -10,11 +11,13 @@ namespace ERS_Intergration.Services
         private readonly Dictionary<string, string> _labels;
         private static decimal R(decimal v) => Math.Round(v, 2, MidpointRounding.AwayFromZero);
         private readonly SapDbContext _db;
-        
-        public InvoiceMapper(IConfiguration cfg, SapDbContext dbContext) {
+        private readonly EmaDbContext _ema;
+
+        public InvoiceMapper(IConfiguration cfg, SapDbContext dbContext, EmaDbContext emaContext) {
             
             _labels = cfg.GetSection("TaxLabels").Get<Dictionary<string, string>>() ?? new();
             _db = dbContext;
+            _ema = emaContext;
         }
        // for now we will make it to accept an invoice number but for production this needs to be automatic
 
@@ -33,6 +36,7 @@ namespace ERS_Intergration.Services
                     $"Invoice with Docnum '{docNum}' was not found in SAP."
                 );
             }
+            
 
             var lines = await _db.Inv1
                 .Where(l => l.DocEntry == invoice.DocEntry)
@@ -57,7 +61,7 @@ namespace ERS_Intergration.Services
                 // Using "now": which date goes on a fiscal invoice for an older SAP invoice is a question for ERS
                 DateAndTimeOfIssue = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss.fff"),
                 InvoiceNumber = invoice.DocNum.ToString(),
-                Cashier = "Test Cashier"
+                Cashier = await ResolveCashierAsync(invoice)
             };
             foreach (var l in lines)
             {
@@ -116,6 +120,7 @@ namespace ERS_Intergration.Services
             if (s.Payments.Count == 0) throw new InvalidOperationException("At least one payment is required");
             if (string.IsNullOrWhiteSpace(s.Cashier)) throw new InvalidOperationException("Cashier is required");
 
+
             var req = new InvoiceRequest
             {
                 DateAndTimeOfIssue = s.InvoiceDate.ToString("yyyy-MM-ddTHH:mm:ss.fff"),
@@ -166,6 +171,45 @@ namespace ERS_Intergration.Services
                 throw new InvalidOperationException($"Payments ({paid}) do not match invoice total ({total}).");
 
             return req;
+        }
+        private async Task<string> ResolveCashierAsync(Oinv invoice)
+        {
+            var docEntryStr = invoice.DocEntry.ToString();
+            var docNumStr = invoice.DocNum.ToString();
+
+            var auditCodes = await _ema.Zaud.AsNoTracking()
+                .Where(z => z.DocEntry != null && z.UserCode != null &&
+                           (z.DocEntry.Trim() == docEntryStr || z.DocEntry.Trim() == docNumStr))
+                .Select(z => z.UserCode!.Trim())
+                .ToListAsync();
+
+            if (auditCodes.Count > 0)
+            {
+                var empName = await _ema.Zemp.AsNoTracking()
+                    .Where(e => e.PersonnelCode != null && auditCodes.Contains(e.PersonnelCode.Trim()))
+                    .Select(e => e.Name)
+                    .FirstOrDefaultAsync(n => !string.IsNullOrWhiteSpace(n));
+
+                if (!string.IsNullOrWhiteSpace(empName))
+                    return empName.Trim();
+            }
+
+            var sapUser = await _db.Ousrs.AsNoTracking()
+                .Where(u => u.Userid == invoice.UserSign)
+                .Select(u => new { u.UserCode, u.UName })
+                .FirstOrDefaultAsync(); 
+
+    if (sapUser != null && !string.Equals(sapUser.UserCode?.Trim(), "EMA", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrWhiteSpace(sapUser.UName))
+                    return sapUser.UName.Trim();
+                if (!string.IsNullOrWhiteSpace(sapUser.UserCode))
+                    return sapUser.UserCode.Trim();
+            }
+
+            return _labels.TryGetValue("DefaultCashier", out var fallback) && !string.IsNullOrWhiteSpace(fallback)
+                ? fallback
+                : "MacMobile";
         }
 
     }

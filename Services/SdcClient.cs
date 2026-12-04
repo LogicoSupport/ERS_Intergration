@@ -73,7 +73,13 @@ namespace ERS_Intergration.Services
                     var r = await _httpClient.GetAsync($"v4/invoices/{requestId}");
                     var body = await r.Content.ReadAsStringAsync();
 
-                    if (r.IsSuccessStatusCode) return (SdcLookup.Found, body);
+                    if (r.IsSuccessStatusCode)
+                    {
+                        var t = body.Trim();
+                        // The SDC answers 200 with a literal null body when it has no invoice for that RequestId
+                        if (t.Length == 0 || t == "null") return (SdcLookup.NotFound, null);
+                        return (SdcLookup.Found, body);
+                    }
                     if (r.StatusCode == System.Net.HttpStatusCode.NotFound) return (SdcLookup.NotFound, null);
                     if (attempt == 0 && body.Contains("1500")) { await SendPinAsync(); continue; } // PIN required
                     return (SdcLookup.Unavailable, null);

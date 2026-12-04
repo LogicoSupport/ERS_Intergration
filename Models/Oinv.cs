@@ -1031,3 +1031,22 @@ public partial class Oinv
 
     public string? UTransferred { get; set; }
 }
+
+public class Zaud
+{
+    public string? AuditNr { get; set; }
+    public string? DocEntry { get; set; }
+    public string? UserCode { get; set; }
+}
+
+public class Zemp
+{
+    public string PersonnelCode { get; set; } = string.Empty;
+    public string? Name { get; set; }
+}
+public class Ocrd
+{
+    public string CardCode { get; set; } = string.Empty;
+    public string? CardName { get; set; }
+    public string? EMail { get; set; }
+}
