@@ -293,7 +293,7 @@ namespace ERS_Intergration.Services
                 {
                     SourceSystem = system,
                     SourceReference = reference,
-                    DocType = FiscalDocType.NormalSale,
+                    DocType = FiscalDocType.NormalSale,//this need to come from wherre tit is ccalled not sure jhust hining when we sendind credit notes 
                     RequestId = BuildRequestId(system, reference)
                 };
                 _db.FiscalInvoices.Add(row);
