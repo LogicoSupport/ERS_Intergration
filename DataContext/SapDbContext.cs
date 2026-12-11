@@ -18,7 +18,8 @@ public partial class SapDbContext : DbContext
 
     public virtual DbSet<Ousr> Ousrs { get; set; }
 
-
+    public virtual DbSet<Orin> Orin { get; set; }
+    public virtual DbSet<Rin1> Rin1 { get; set; }
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.UseCollation("SQL_Latin1_General_CP850_CI_AS");
@@ -2317,6 +2318,8 @@ public partial class SapDbContext : DbContext
             entity.Property(e => e.WallPaper).HasColumnType("ntext");
         });
 
+        modelBuilder.Entity<Orin>(e => { e.ToTable("ORIN"); e.HasKey(x => x.DocEntry); });
+        modelBuilder.Entity<Rin1>(e => { e.ToTable("RIN1"); e.HasKey(x => new { x.DocEntry, x.LineNum }); });
         OnModelCreatingPartial(modelBuilder);
     }
 

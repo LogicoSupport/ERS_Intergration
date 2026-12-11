@@ -11,6 +11,9 @@ namespace ERS_Intergration.Services
 {
     public record RenderedEmail(string Subject, string Html, string Text, byte[]? QrPng);
 
+    /// <summary>What a refund email needs to know about the invoice it refunds.</summary>
+    public record RefundEmailInfo(int BaseDocEntry, string OriginalInvoiceNumber, string OriginalSdcInvoiceNumber, string Reason);
+
     /// <summary>
     /// Builds the customer email from what the SDC returned (stored on the FiscalInvoice row) plus the request we sent
     /// (line items). Nothing is read from SAP here, so the email always matches what was actually fiscalised.
@@ -22,8 +25,14 @@ namespace ERS_Intergration.Services
 
         public InvoiceEmailRenderer(IOptions<EmailOptions> opt) => _o = opt.Value;
 
-        public RenderedEmail Render(FiscalInvoice f, string customerName)
+        public RenderedEmail Render(FiscalInvoice f, string customerName, RefundEmailInfo? refund = null)
         {
+            var isRefund = f.DocType == FiscalDocType.NormalRefund;
+            if (isRefund && refund is null)
+                throw new InvalidOperationException("A refund email needs the original invoice details.");
+            var noun = isRefund ? "refund" : "invoice";
+            var accent = isRefund ? RefundAccent : Accent();
+
             using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(f.RequestJson) ? "{}" : f.RequestJson);
             var root = doc.RootElement;
 
@@ -57,14 +66,14 @@ namespace ERS_Intergration.Services
 
             var support = string.IsNullOrWhiteSpace(_o.SupportEmail)
                 ? ""
-                : $"Questions about this invoice? Contact <a href=\"mailto:{Enc(_o.SupportEmail)}\" style=\"color:{Accent()};\">{Enc(_o.SupportEmail)}</a>.";
+                : $"Questions about this {noun}? Contact <a href=\"mailto:{Enc(_o.SupportEmail)}\" style=\"color:{accent};\">{Enc(_o.SupportEmail)}</a>.";
 
             var map = new Dictionary<string, string>
             {
                 ["CompanyName"] = Enc(_o.CompanyName),
                 ["LogoBlock"] = logo,                                   // already safe HTML
-                ["Accent"] = Accent(),
-                ["Preheader"] = Enc($"Invoice {invoiceNo} - total {Money(total)} - verified by ERS"),
+                ["Accent"] = accent,
+                ["Preheader"] = Enc($"{(isRefund ? "Refund" : "Invoice")} {invoiceNo} - total {Money(total)} - verified by ERS"),
                 ["InvoiceNumber"] = Enc(invoiceNo),
                 ["IssueDate"] = Enc(issuedText),
                 ["CustomerName"] = Enc(customerName),
@@ -77,30 +86,38 @@ namespace ERS_Intergration.Services
                 ["Counter"] = Enc(f.InvoiceCounter ?? ""),
                 ["SdcTime"] = Enc(issuedText),
                 ["Journal"] = Enc(f.Journal ?? ""),
-                ["SupportLine"] = support                               // already safe HTML
+                ["SupportLine"] = support,                              // already safe HTML
+                ["OriginalInvoiceNumber"] = Enc(refund?.OriginalInvoiceNumber),
+                ["OriginalSdcInvoiceNumber"] = Enc(refund?.OriginalSdcInvoiceNumber),
+                ["RefundReason"] = Enc(refund?.Reason)
             };
 
-            var html = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Templates", "InvoiceEmail.html"));
+            var html = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Templates", isRefund ? "InvoiceRefundEmail.html" : "InvoiceEmail.html"));
             foreach (var kv in map) html = html.Replace("{{" + kv.Key + "}}", kv.Value);
 
             var text = new StringBuilder()
-                .AppendLine($"Tax invoice {invoiceNo} - {_o.CompanyName}")
+                .AppendLine(isRefund ? $"Refund receipt {invoiceNo} - {_o.CompanyName}" : $"Tax invoice {invoiceNo} - {_o.CompanyName}")
                 .AppendLine()
                 .AppendLine($"Dear {customerName},")
-                .AppendLine("Thank you for your business. Your invoice has been fiscalised with the Eswatini Revenue Service.")
+                .AppendLine(isRefund
+                    ? $"A refund has been issued against invoice {refund!.OriginalInvoiceNumber} (SDC {refund.OriginalSdcInvoiceNumber}) because {refund.Reason}. The refund has been fiscalised with the Eswatini Revenue Service."
+                    : "Thank you for your business. Your invoice has been fiscalised with the Eswatini Revenue Service.")
                 .AppendLine()
                 .AppendLine($"Issued: {issuedText}")
-                .AppendLine($"Total: {Money(total)} (VAT {Money(vat)})")
+                .AppendLine($"{(isRefund ? "Total refunded" : "Total")}: {Money(total)} (VAT {Money(vat)})")
                 .AppendLine()
-                .AppendLine($"Verify this invoice: {verifyUrl}")
-                .AppendLine($"SDC invoice number: {f.SdcInvoiceNumber}")
+                .AppendLine($"Verify this {noun}: {verifyUrl}")
+                .AppendLine($"SDC {noun} number: {f.SdcInvoiceNumber}")
                 .AppendLine($"Invoice counter: {f.InvoiceCounter}")
                 .ToString();
 
-            return new RenderedEmail($"Tax invoice {invoiceNo} from {_o.CompanyName}", html, text, QrPng(f));
+            var subject = isRefund ? $"Refund receipt {invoiceNo} from {_o.CompanyName}" : $"Tax invoice {invoiceNo} from {_o.CompanyName}";
+            return new RenderedEmail(subject, html, text, QrPng(f));
         }
 
         // --- helpers ------------------------------------------------------------------------------------
+
+        private const string RefundAccent = "#b45309";   // amber, so a refund is not mistaken for an invoice
 
         private const string Cell = "padding:10px 12px;font-family:'Segoe UI',Arial,sans-serif;font-size:13px;color:#243b53;border-bottom:1px solid #e4e9f0;";
 

@@ -1,8 +1,12 @@
+using ERS_Intergration.Controllrts;
 using ERS_Intergration.DataContext;
 using ERS_Intergration.Models;
 using ERS_Intergration.Services;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
 using Scalar.AspNetCore;
+using System.Text;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -17,6 +21,11 @@ builder.Services.AddHostedService<AutoPushWorker>();
 builder.Services.AddHostedService<InvoiceEmailWorker>();
 builder.Services.AddSingleton<InvoiceEmailRenderer>();
 builder.Services.AddScoped<AutoPushService>();
+builder.Services.AddSingleton<LdapAuthService>();
+builder.Services.AddScoped<AdminService>();
+builder.Services.AddScoped<TokenService>();
+builder.Services.AddScoped<RuntimeSettings>();
+
 builder.Services.AddHttpClient<SdcClient>(c =>
 {
     c.BaseAddress = new Uri(builder.Configuration["SDC:Url"]!.TrimEnd('/') + "/");
@@ -36,6 +45,26 @@ builder.Services.AddDbContext<FiscalDbContext>(o =>
 builder.Services.AddDbContext<EmaDbContext>(options =>
     options.UseSqlServer(builder.Configuration.GetConnectionString("EMA")));
 builder.Services.AddScoped<FiscalisationService>();
+builder.Services.Configure<LdapOptions>(builder.Configuration.GetSection("Ldap"));
+builder.Services.Configure<JwtOptions>(builder.Configuration.GetSection("Jwt"));
+var jwt = builder.Configuration.GetSection("Jwt").Get<JwtOptions>() ?? new JwtOptions();
+if (jwt.Key.Length < 32)
+    throw new InvalidOperationException("Jwt:Key is missing or shorter than 32 characters.");
+
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(o =>
+    {
+        o.MapInboundClaims = false;   // keep "name" and "role" as TokenService writes them
+        o.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidIssuer = jwt.Issuer,
+            ValidAudience = jwt.Audience,
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwt.Key)),
+            ValidateIssuerSigningKey = true,
+            NameClaimType = "name",
+            RoleClaimType = "role"
+        };
+    });
 builder.Services.AddOpenApi();
 builder.Services.AddCors(options =>
 {
@@ -66,6 +95,7 @@ if (app.Environment.IsDevelopment())
 app.UseCors("AllowAll");
 app.UseHttpsRedirection();
 
+app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapControllers();

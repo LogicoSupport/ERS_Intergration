@@ -12,6 +12,7 @@ namespace ERS_Intergration.Services
     public class FiscalisationService
     {
         private const int ArInvoice = 13;
+        private const int ArCreditMemo = 14;
         private readonly InvoiceMapper _mapper;
         private readonly SdcClient _sdc;
         private readonly FiscalDbContext _db;
@@ -87,75 +88,9 @@ namespace ERS_Intergration.Services
                 SdcLock.Release();
             }
         }
-        private async Task<InvoiceRequest> BuildCancellationRequestAsync(
-    int docEntry, int docNum, FiscalInvoice originalSale)
+        public FiscalisationService(InvoiceMapper mapper, SdcClient sdc, FiscalDbContext db, SapDbContext sap)
         {
-            var invoice = await _sap.Oinv.AsNoTracking()
-                .FirstOrDefaultAsync(x => x.DocEntry == docEntry)
-                ?? throw new InvalidOperationException($"Invoice DocEntry '{docEntry}' was not found in SAP.");
-
-            var lines = await _sap.Inv1.AsNoTracking()
-                .Where(l => l.DocEntry == docEntry)
-                .ToListAsync();
-
-            if (lines.Count == 0)
-                throw new InvalidOperationException($"Invoice DocNum '{docNum}' has no lines.");
-
-            // Optional: check if the invoice was marked printed in SAP (if 'Printed' exists on your Oinv entity)
-            // var wasPrinted = string.Equals(invoice.Printed, "Y", StringComparison.OrdinalIgnoreCase);
-
-            var req = new InvoiceRequest
-            {
-                DateAndTimeOfIssue = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss.fff"),
-                InvoiceNumber = invoice.DocNum.ToString(),
-                Cashier = "Test Cashier"
-                // TODO: Set ERS v4 cancellation / credit-note fields required by your schema, e.g.:
-                // InvoiceType = "CreditNote",
-                // ReferentDocumentNumber = originalSale.SdcInvoiceNumber
-            };
-
-            // TODO: Confirm whether ERS SDC v4 expects positive quantities/amounts with a CreditNote type
-            // or negative values on lines/payment/totals, and populate tax labels via _mapper / TaxLabels.
-            return req;
-        }
-
-        private async Task SendCancellationAsync(FiscalInvoice row, InvoiceRequest req)
-        {
-            await SdcLock.WaitAsync();
-            try
-            {
-                try
-                {
-                    // TODO: If ERS uses a separate cancellation endpoint instead of v4/invoices,
-                    // add that call on SdcClient (preserving the 1500 PIN retry logic).
-                    var result = await _sdc.CreateInvoiceAsync(req, row.RequestId);
-                    ApplyResponse(row, result);
-                }
-                catch (TaskCanceledException)
-                {
-                    row.ErrorMessage = "Timed out waiting for the SDC. Verify with GET v4/invoices/" + row.RequestId + " before resending.";
-                }
-                catch (SdcException ex)
-                {
-                    row.Status = FiscalStatus.Failed;
-                    row.ErrorMessage = ex.Message;
-                }
-                catch (Exception ex)
-                {
-                    row.ErrorMessage = "Unconfirmed: " + ex.Message;
-                }
-
-                row.UpdatedAt = DateTime.UtcNow;
-                await _db.SaveChangesAsync();
-            }
-            finally
-            {
-                SdcLock.Release();
-            }
-        }
-        public FiscalisationService(InvoiceMapper mapper, SdcClient sdc, FiscalDbContext db,SapDbContext sap)
-        {
-            _mapper = mapper; _sdc = sdc; _db = db; _sap = sap; 
+            _mapper = mapper; _sdc = sdc; _db = db; _sap = sap;
         }
 
         public async Task<FiscalInvoice> SubmitSaleAsync(int docNum)
@@ -213,62 +148,67 @@ namespace ERS_Intergration.Services
             return row;
         }
 
-        // this method might not be accurate as i am not sure how to send canncelled invoices to the SDC
-        //but what will do is ille change the status of the invoice to cancelled and then send it to the SDC
-        public async Task<FiscalInvoice> SubmitCancellationAsync(FiscalInvoice cancellationRow)
+        /// <summary>
+        /// Sends a Normal + Refund (NR) receipt for a queued NormalRefund row: either a posted SAP credit memo
+        /// (SapObjType 14) or an invoice cancelled in SAP (SapObjType 13). The refund always refers to the SDC
+        /// invoice number of the signed original sale, so nothing is sent unless that sale is Signed.
+        /// </summary>
+        public async Task<FiscalInvoice> SubmitRefundAsync(FiscalInvoice queued)
         {
-            ArgumentNullException.ThrowIfNull(cancellationRow);
+            ArgumentNullException.ThrowIfNull(queued);
+            if (queued.DocType != FiscalDocType.NormalRefund)
+                throw new InvalidOperationException($"SubmitRefundAsync only handles NormalRefund rows (got {queued.DocType}).");
 
-            var docEntry = Convert.ToInt32(cancellationRow.SapDocEntry);
-            var docNum = Convert.ToInt32(cancellationRow.SapDocNum);
-            var sourceRef = string.IsNullOrWhiteSpace(cancellationRow.SourceReference)
-                ? docEntry.ToString()
-                : cancellationRow.SourceReference;
+            var row = await _db.FiscalInvoices.FirstAsync(f => f.Id == queued.Id);
 
-            var row = await _db.FiscalInvoices.FirstOrDefaultAsync(f =>
-                f.SourceSystem == cancellationRow.SourceSystem &&
-                f.SourceReference == sourceRef &&
-                f.DocType == FiscalDocType.Cancellation);
-
-            row ??= cancellationRow;
-
-            // Never resend a cancellation that is already signed or awaiting recovery
+            // Never resend a refund that is already signed or awaiting recovery
             if (row.Status == FiscalStatus.Signed) return row;
             if (row.Status == FiscalStatus.Pending) return row;
 
-            var originalSale = await _db.FiscalInvoices.AsNoTracking()
-                .FirstOrDefaultAsync(f =>
-                    f.SourceSystem == row.SourceSystem &&
-                    f.SourceReference == sourceRef &&
-                    f.DocType == FiscalDocType.NormalSale &&
-                    f.Status == FiscalStatus.Signed);
+            var docEntry = Convert.ToInt32(row.SapDocEntry);
 
-            if (originalSale == null)
+            // Mapping throws on bad SAP data before the row is touched (AutoPushService records the failure)
+            InvoiceRequest req;
+            int baseInvoiceDocEntry;
+            if (row.SapObjType == ArCreditMemo)
+            {
+                (req, baseInvoiceDocEntry) = await _mapper.MapCreditMemo(docEntry);
+            }
+            else if (row.SapObjType == ArInvoice)
+            {
+                req = await _mapper.MapCancelledInvoice(docEntry);
+                baseInvoiceDocEntry = docEntry;
+            }
+            else
+            {
+                throw new InvalidOperationException($"Refund row {row.RequestId} has unsupported SapObjType '{row.SapObjType}'.");
+            }
+
+            // The reference ERS needs: the SDC invoice number of the signed original
+            var baseRef = baseInvoiceDocEntry.ToString();
+            var original = await _db.FiscalInvoices.AsNoTracking().FirstOrDefaultAsync(f =>
+                f.SourceSystem == row.SourceSystem &&
+                f.SourceReference == baseRef &&
+                f.DocType == FiscalDocType.NormalSale &&
+                f.Status == FiscalStatus.Signed);
+
+            if (original == null || string.IsNullOrWhiteSpace(original.SdcInvoiceNumber))
                 throw new InvalidOperationException(
-                    $"Cannot cancel {row.SourceSystem}:{sourceRef} because no Signed NormalSale record was found.");
+                    $"Cannot refund against invoice DocEntry {baseRef}: no Signed NormalSale record with an SDC invoice number was found.");
 
-            // Build cancellation request from SAP OINV + INV1 (MapSales rejects Canceled == "Y")
-            var req = await BuildCancellationRequestAsync(docEntry, docNum, originalSale);
+            req.ReferentDocumentNumber = original.SdcInvoiceNumber;
 
-            if (string.IsNullOrWhiteSpace(row.RequestId))
-                row.RequestId = $"CXL-{docEntry}";
-
-            if (_db.Entry(row).State == EntityState.Detached)
-                _db.FiscalInvoices.Add(row);
-
-            row.SapDocEntry = docEntry;
-            row.SapDocNum = docNum;
             row.Status = FiscalStatus.Pending;
             row.Attempts++;
             row.RequestJson = JsonSerializer.Serialize(req);
             row.ErrorMessage = null;
             row.UpdatedAt = DateTime.UtcNow;
-
             await _db.SaveChangesAsync();
 
-            await SendCancellationAsync(row, req);
+            await SendAsync(row, req);
             return row;
         }
+
         public async Task<FiscalInvoice> SubmitSaleAsync(FiscaliseSaleRequest s)
         {
             var system = (s.SourceSystem ?? "").Trim().ToUpperInvariant();
@@ -364,6 +304,47 @@ namespace ERS_Intergration.Services
                 }
             }
             return resolved;
+        }
+
+        /// <summary>Admin "re-check with SDC" for one Pending row (RecoverPendingAsync sweeps up to 50).</summary>
+        public async Task<(FiscalInvoice? Row, string Outcome)> RecoverOneAsync(long id, CancellationToken ct)
+        {
+            var row = await _db.FiscalInvoices.FirstOrDefaultAsync(f => f.Id == id && f.Status == FiscalStatus.Pending, ct);
+            if (row is null) return (null, "NotPending");
+
+            await SdcLock.WaitAsync(ct);
+            try
+            {
+                var (status, body) = await _sdc.LookupAsync(row.RequestId);
+                if (status == SdcLookup.Unavailable) return (row, "Unavailable");
+
+                if (status == SdcLookup.Found)
+                {
+                    try { ApplyResponse(row, body!); }
+                    catch (Exception ex)
+                    {
+                        row.ErrorMessage = "Recovery could not read SDC response: " + ex.Message;
+                        row.ResponseJson = body;
+                        row.Status = FiscalStatus.NeedsReview;     // may be signed: a human must look
+                    }
+                }
+                else // NotFound: the SDC never received it
+                {
+                    row.Status = FiscalStatus.Failed;
+                    row.ErrorMessage = "Recovered: SDC has no record of this RequestId. Safe to resend.";
+                    if (row.DocType == FiscalDocType.NormalSale) row.NextAttemptAt = DateTime.UtcNow;
+                }
+
+                row.UpdatedAt = DateTime.UtcNow;
+                await _db.SaveChangesAsync(ct);
+                return (row, row.Status.ToString());
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                _db.Entry(row).State = EntityState.Detached;
+                return (row, "Conflict");
+            }
+            finally { SdcLock.Release(); }
         }
     }
 }

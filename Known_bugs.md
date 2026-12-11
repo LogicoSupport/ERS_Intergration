@@ -1,7 +1,7 @@
 # ERS Fiscalisation API: known bugs and open items
 
 Companion to `README.md`. Kept separate so each item is easy to find when we come back to it.
-Reviewed against the code delivered up to 2026-12-04.
+Reviewed against the code delivered up to 2026-12-11 (refund rework and refund emails; plus sandbox `v4/invoices` docType testing).
 
 **Severity:** *Blocker* = must be closed (or accepted in writing) before production. *High* = fix before or shortly after go-live. *Medium* / *Low* = schedule.
 
@@ -9,7 +9,7 @@ Reviewed against the code delivered up to 2026-12-04.
 
 | ID | Severity | Area | Short description | Status |
 |---|---|---|---|---|
-| KB-01 | **Blocker** | Cancellations | Cancellation request is an incomplete stub and is not fail-closed | Open |
+| KB-01 | **Blocker** | Refunds | Cancellation stub rebuilt as Normal + Refund (credit memos and cancellations); off by default; ERS/sandbox confirmation outstanding | Fixed in code, verify |
 | KB-02 | **Blocker** | SDC recovery | SDC lookup route for Pending invoices is unconfirmed | Open (verify) |
 | KB-03 | High | SDC recovery | Recovered "SDC never received it" rows are never retried by auto-push | Open |
 | KB-04 | High | SDC recovery | Unreadable recovery answer leaves the row Pending silently | Open |
@@ -26,17 +26,33 @@ Reviewed against the code delivered up to 2026-12-04.
 | KB-15 | Medium | Admin | LDAP package/version compatibility | Verify |
 | KB-16 | Medium | Hardening | Login throttle, token lifetime, roles, Graph scope, API rate limiting | Open |
 | KB-17 | Low | Scope | Features not built yet | Open |
+| KB-18 | Medium | Refunds | Total refunds against one invoice are not capped at the invoice total | Open |
+| KB-19 | Medium | Admin | Refund rows cannot be retried or skipped from the admin UI | Open (verify) |
+| KB-20 | Medium | Refunds | A credit memo whose invoice is not signed waits silently, and is lost after the lookback window | Open |
+| KB-21 | Medium | Refunds | A credit memo or cancellation reversed after its refund was signed is not handled | Open |
+| KB-22 | Low | Refunds | Credit memos with mixed/multiple base invoices need a manual decision; refund cashier is the SAP posting user | By design |
 
 ---
 
 ## Blockers
 
-### KB-01: Cancellation request is a stub and is not fail-closed
-- **Where:** `FiscalisationService.BuildCancellationRequestAsync` / `SendCancellationAsync`, called by `AutoPushService.QueueCancellationsAsync` and `ProcessOneAsync`.
-- **What happens:** when a signed EMA invoice is cancelled in SAP, a `Cancellation` row is queued and the request that is sent to the SDC contains only the issue time, invoice number and the placeholder cashier "Test Cashier". It has no `ReferentDocumentNumber`, no items and no confirmed document type. In the DevSDC this is harmless. In production the SDC may reject it or, worse, sign a wrong fiscal document, which cannot be undone.
-- **The handover README said** this would fail closed (`CancellationRequestBuilder` throws until the ERS fields are filled in). The delivered service does not use it.
-- **Fix:** until the real request is confirmed against the ERS Developer Portal, make the builder throw (`InvalidOperationException`), or add `AutoPush:CancellationsEnabled` (default `false`) and skip `QueueCancellationsAsync` when it is off. The row then ends in `NeedsReview` and is visible in the UI. Afterwards build the real request (original invoice number as referent, items, correct type) and test it in the DevSDC.
-- **Note:** the email side is already protected, because it checks SAP's `Canceled` flag and the existence of a `Cancellation` row.
+### KB-01: Refund sending was an incomplete stub: rebuilt, ERS confirmation outstanding
+- **Original problem:** `BuildCancellationRequestAsync` built an incomplete `InvoiceRequest` (`Cashier = "Test Cashier"`, no `InvoiceType`, `TransactionType`, `ReferentDocumentNumber`, items, payments or tax labels), and cancellations were triggered only by `OINV.Canceled = 'Y'`, which misses partial credits (a credit memo leaves the invoice un-cancelled).
+- **Sandbox finding on `v4/invoices` (unchanged):** `invoiceType` `"Cancellation"`, `"DebitNote"` and `"CreditNote"` return `400` / `2805`. `invoiceType = "Normal"`, `transactionType = "Refund"`, `referentDocumentNumber = "<original SdcInvoiceNumber>"` returns `200` and an `NR` receipt.
+- **What was done (code):**
+  - Refunds are `FiscalDocType.NormalRefund` rows, queued by `AutoPushService.QueueRefundsAsync` from (a) posted SAP credit memos (`ORIN`/`RIN1`, full or partial, `CM-<DocEntry>`) whose base invoice is `Signed`, and (b) invoices cancelled after signing (`CXL-<DocEntry>`).
+  - `InvoiceMapper.MapCreditMemo` / `MapCancelledInvoice` build the request from `RIN1` or `INV1` lines with the same tax-label, price and total checks as sales; `FiscalisationService.SubmitRefundAsync` sets `ReferentDocumentNumber` from the signed original and sends it. Nothing is sent if the original is not `Signed`.
+  - `BuildCancellationRequestAsync`, `SendCancellationAsync` and `SubmitCancellationAsync` are removed. Old `Cancellation`, `CreditNote` and `DebitNote` rows are never sent (they end in `NeedsReview`).
+  - Fail-closed: `AutoPush:RefundsEnabled` defaults to `false`. Credit memos with no linked invoice are `Skipped` (`NO_BASE_INVOICE`); mixed-base credit memos and "cancelled and also credited" invoices go to `NeedsReview`.
+  - Refund emails use `InvoiceRefundEmail.html` (see README section 8).
+- **Still to verify before this can be closed (sandbox, then ERS in writing):**
+  1. A partial credit memo and a full cancellation each return `200` / `NR` and the receipt references the original SDC number (README tests 14 and 15).
+  2. Positive amounts are accepted on a refund (the simple sandbox payload worked; confirm with real multi-line, multi-VAT-rate data).
+  3. Payment type: the placeholder `Other` is accepted, and what ERS expects on a refund (for example the original payment type).
+  4. `referentDocumentDT`: left empty (the sandbox test passed); confirm production does not require it.
+  5. Whether refunding a whole signed invoice with an `NR` is the accepted treatment for an invoice cancelled in SAP, and whether ERS limits refund totals (see KB-18).
+  6. That the lines used for a cancellation (the original invoice lines) are what ERS expects.
+- **Until closed:** keep `AutoPush:RefundsEnabled=false` in production.
 
 ### KB-02: SDC lookup route is unconfirmed
 - **Where:** `SdcClient.LookupAsync` (`GET v4/invoices/{requestId}`), used by `PendingRecoveryWorker`, `RecoverPendingAsync` and `RecoverOneAsync` (admin "Re-check").
@@ -64,14 +80,14 @@ Operators can use Retry in the admin UI as a workaround.
 - **Fix:** set `row.Status = FiscalStatus.NeedsReview`, keep `ResponseJson = body` and the error message, and remove the `NextAttemptAt` assignment. The admin API already treats such a row as "may be signed: check manually, do not retry or skip" (this is what `RecoverOneAsync` does).
 
 ### KB-05: Two ways in for EMA invoices, and different RequestId formats
-- **What happens:** EMA can call `POST /api/fiscal/invoices`, and auto-push also fiscalises the same EMA invoices from SAP. The unique index on (`SourceSystem`, `SourceReference`, `DocType`) prevents two fiscal rows, but the RequestId formats differ: the README says `EMA-<ref>`, while `AutoPushService` creates `INV-<DocEntry>` (and `CXL-<DocEntry>`).
+- **What happens:** EMA can call `POST /api/fiscal/invoices`, and auto-push also fiscalises the same EMA invoices from SAP. The unique index on (`SourceSystem`, `SourceReference`, `DocType`) prevents two fiscal rows, but the RequestId formats differ: the README says `EMA-<ref>`, while `AutoPushService` creates `INV-<DocEntry>` for sales (refund rows use `CM-<DocEntry>` and `CXL-<DocEntry>`).
 - **Risks:** it is unclear which RequestId ends up stored when both paths touch one invoice, and the SDC lookup uses the stored RequestId. The EMA payload (real cashier, payment type, date) also differs from what auto-push builds from SAP.
 - **Decision needed:** should EMA stop calling the push API once auto-push is live? Then confirm (a) which RequestId `SubmitSaleAsync` writes for a queued row, and (b) that recovery looks up the same value.
 
 ### KB-06: An email can go out before a later cancellation
 - **Where:** `InvoiceEmailService.EnqueueSignedAsync`.
 - **What happens:** the email is queued the moment the invoice is signed and sent within one sweep (about a minute). A cancellation made later cannot stop an email that has already left. (The check that skips emails for invoices already cancelled **is** fixed in the delivered `InvoiceEmailService.cs`; confirm that version is deployed.)
-- **Fix:** add `Email:HoldMinutes` (for example 15 to 30) and set `NextAttemptAt = now.AddMinutes(HoldMinutes)` when queueing.
+- **Fix:** add `Email:HoldMinutes` (for example 15 to 30) and set `NextAttemptAt = now.AddMinutes(HoldMinutes)` when queueing. (Refund emails are queued the same way and would use the same hold.)
 
 ---
 
@@ -101,6 +117,26 @@ The project referenced both `Novell.Directory.Ldap` 2.2.1 and `Novell.Directory.
 
 ---
 
+### KB-18: No cap on total refunds against one invoice
+- **Where:** `FiscalisationService.SubmitRefundAsync`.
+- **What happens:** each credit memo is refunded on its own. Nothing checks that the sum of signed refunds against an invoice stays within the invoice total (a data-entry mistake in SAP, such as two credit memos for the same goods, would be fiscalised twice). `FiscalInvoices` has no column linking a refund to its original.
+- **Fix:** add a `ReferentSourceReference` (or original `FiscalInvoice` id) column to refund rows, and before sending compare `sum(signed refunds) + this refund` with the original `TotalAmount`; fail into `NeedsReview` above it. Confirm with ERS whether the SDC enforces a limit itself (KB-01, point 5).
+
+### KB-19: Refund rows cannot be retried or skipped from the admin UI
+- **Where:** `AdminService` retry/skip, which apply only to EMA `NormalSale` rows (README 9.1). Not re-checked against the delivered `AdminService.cs`.
+- **What happens:** a refund in `NeedsReview` or `Failed` has no UI action. The dashboard `docType` filter lists them, but an operator needs a database edit.
+- **Fix:** allow `NormalRefund` in retry and skip (same safety rule: a `NeedsReview` row holding an unreadable SDC response stays neither retryable nor skippable), and show the original invoice on the refund detail.
+
+### KB-20: Credit memos wait silently when the invoice is not signed, and expire
+- **Where:** `AutoPushService.QueueCreditMemosAsync`.
+- **What happens:** a credit memo is queued only once its base invoice has a `Signed` `NormalSale` row. If the invoice is stuck, `Skipped` or `NeedsReview`, or was never fiscalised (older than `StartFromDate`), the credit memo never gets a row and nothing says so. A credit memo older than `CancellationLookbackDays` (default 30) when its invoice finally signs is never queued.
+- **Mitigation:** after a long outage, raise `CancellationLookbackDays` temporarily. **Fix:** include these in the daily reconciliation proposed under KB-09 (credit memos since `StartFromDate` with no refund row and a signed invoice).
+
+### KB-21: A reversed credit memo or cancellation is not handled
+- **Where:** `AutoPushService`, `InvoiceEmailService`.
+- **What happens:** if a credit memo (or a cancellation) is cancelled in SAP after its refund was already signed, nothing is sent to the SDC and the refund stands in ERS. If an invoice is credited and later cancelled, the second case is guarded (`NeedsReview`), but the first is not detected. A pending refund email is also still sent.
+- **Fix:** detect `ORIN.Canceled = 'Y'` for signed `CM-` rows, flag them `NeedsReview` with a clear message, and decide with ERS how to reverse a refund.
+
 ## Low
 
 ### KB-11: Auto-push interval defaults differ and have no minimum
@@ -115,8 +151,12 @@ There is one outbox row per invoice, so a resend clears `SentAt`, `ToAddress` an
 ### KB-14: At-least-once email delivery (by design)
 If Graph accepts a message but the database save then fails, the row is marked `Failed` and the customer receives the email again. A "Sending" state would make it at-most-once instead (risking a missed email). Accepted trade-off unless the business decides otherwise.
 
+### KB-22: Refund edge cases left to a person
+- **Mixed or multiple base invoices:** a credit memo whose lines come from different invoices, or only partly from an invoice, goes to `NeedsReview` ("not based on one single A/R invoice"). It may be a real refund needing one receipt per invoice; decide with accounting. A credit memo with no invoice link at all is `Skipped` (`NO_BASE_INVOICE`), not flagged.
+- **Cashier:** a refund shows the SAP user who posted the credit memo (the EMA audit table is keyed by invoice, not credit memo), falling back to `TaxLabels:DefaultCashier`. Confirm this is acceptable to ERS and finance.
+
 ### KB-17: Not built yet
-Email preview endpoint (needs the mail record's body field from `InvoiceEmailRenderer`); a cancellations view in the UI (blocked by KB-01); the admin UI itself; `AdminController` has no unit or integration tests.
+Email preview endpoint (needs the mail record's body field from `InvoiceEmailRenderer`); a refunds view in the UI and retry/skip for refund rows (KB-19); an embedded (CID) company logo, because `Email:LogoUrl` only links an image and some mail clients block it until the reader allows pictures; the admin UI itself; `AdminController` has no unit or integration tests.
 
 ---
 
@@ -130,3 +170,7 @@ Email preview endpoint (needs the mail record's body field from `InvoiceEmailRen
 | R-4 | Old README listed an `Ocrd` DbSet | Not needed: the recipient comes from `Oinv.Email`. Removed from the setup steps |
 | R-5 | Duplicate `LdapException` / `LdapReferralException` build errors | Remove the older `Novell.Directory.Ldap` package (see KB-15) |
 | R-6 | `OverrideToAddress` / `EmailStatus.NoAddress` not found | README section 13.2 adds them to the model; run `Sql/01_admin_tables.sql` |
+| R-7 | Cancellation request was an incomplete stub | Replaced by `SubmitRefundAsync` (Normal + Refund referencing the signed invoice); old methods removed (see KB-01, which stays open until ERS confirms) |
+| R-8 | Credit memos not linked to an invoice would have shown as failures | Now `Skipped` with `ErrorCode = NO_BASE_INVOICE` |
+| R-9 | Sale-email "cancelled after signing" check relied on the old `Cancellation` row | Now checks the `CXL-<DocEntry>` `NormalRefund` row (and SAP `Canceled`) |
+| R-10 | No refund email template | `InvoiceRefundEmail.html`; renderer and email service handle `NormalRefund` rows |

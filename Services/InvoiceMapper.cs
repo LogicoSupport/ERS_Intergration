@@ -13,13 +13,14 @@ namespace ERS_Intergration.Services
         private readonly SapDbContext _db;
         private readonly EmaDbContext _ema;
 
-        public InvoiceMapper(IConfiguration cfg, SapDbContext dbContext, EmaDbContext emaContext) {
-            
+        public InvoiceMapper(IConfiguration cfg, SapDbContext dbContext, EmaDbContext emaContext)
+        {
+
             _labels = cfg.GetSection("TaxLabels").Get<Dictionary<string, string>>() ?? new();
             _db = dbContext;
             _ema = emaContext;
         }
-       // for now we will make it to accept an invoice number but for production this needs to be automatic
+        // for now we will make it to accept an invoice number but for production this needs to be automatic
 
         public async Task<InvoiceRequest> MapSales(int docNum)
         {
@@ -28,7 +29,7 @@ namespace ERS_Intergration.Services
             {
                 throw new InvalidOperationException("Invoice number required");
             }
-            var invoice = await _db.Oinv.FirstOrDefaultAsync( x => x.DocNum== docNum);
+            var invoice = await _db.Oinv.FirstOrDefaultAsync(x => x.DocNum == docNum);
 
             if (invoice == null)
             {
@@ -36,7 +37,7 @@ namespace ERS_Intergration.Services
                     $"Invoice with Docnum '{docNum}' was not found in SAP."
                 );
             }
-            
+
 
             var lines = await _db.Inv1
                 .Where(l => l.DocEntry == invoice.DocEntry)
@@ -172,6 +173,167 @@ namespace ERS_Intergration.Services
 
             return req;
         }
+        // ---- Refunds: invoiceType = Normal, transactionType = Refund, referencing the signed invoice -----------
+        // Triggered by (a) a posted SAP A/R Credit Memo (ORIN/RIN1) copied from an invoice, partial or full, and
+        // (b) an invoice cancelled in SAP (OINV.Canceled = 'Y'), which is refunded in full.
+        // ReferentDocumentNumber is NOT set here: FiscalisationService fills it from the signed NormalSale row.
+
+        private const int ArInvoiceObjType = 13;
+
+        private sealed record RefundLine(int LineNum, string? Description, string? ItemCode, string? Unit,
+                                         decimal Quantity, decimal Price, decimal Net, decimal Gross, string? VatGroup);
+
+        /// <summary>The single A/R invoice all lines of a credit memo were copied from; null if lines have no base, or different bases.</summary>
+        public static int? SingleInvoiceBase(IEnumerable<(int? BaseType, int? BaseEntry)> lines)
+        {
+            var bases = lines
+                .Select(l => l.BaseType == ArInvoiceObjType ? l.BaseEntry : null)
+                .Distinct()
+                .ToList();
+            return bases.Count == 1 ? bases[0] : null;
+        }
+
+        public async Task<(InvoiceRequest Request, int BaseInvoiceDocEntry)> MapCreditMemo(int docEntry)
+        {
+            var memo = await _db.Orin.AsNoTracking().FirstOrDefaultAsync(x => x.DocEntry == docEntry)
+                ?? throw new InvalidOperationException($"Credit memo DocEntry '{docEntry}' was not found in SAP.");
+
+            if (memo.Canceled != "N")
+                throw new InvalidOperationException($"Credit memo {memo.DocNum} is cancelled in SAP and cannot be sent.");
+
+            var lines = await _db.Rin1.AsNoTracking()
+                .Where(l => l.DocEntry == docEntry)
+                .OrderBy(l => l.LineNum)
+                .ToListAsync();
+            if (lines.Count == 0)
+                throw new InvalidOperationException($"Credit memo {memo.DocNum} has no lines.");
+
+            var baseEntry = SingleInvoiceBase(lines.Select(l => (l.BaseType, l.BaseEntry)))
+                ?? throw new InvalidOperationException(
+                    $"Credit memo {memo.DocNum} is not based on one single A/R invoice, so there is no signed invoice to refer to. Needs a manual decision.");
+
+            var items = lines.Select(l => new RefundLine(
+                l.LineNum, l.Dscription, l.ItemCode, l.UnitMsr,
+                Convert.ToDecimal(l.Quantity), Convert.ToDecimal(l.Price),
+                Convert.ToDecimal(l.LineTotal), Convert.ToDecimal(l.GTotal), l.VatGroup)).ToList();
+
+            var req = BuildRefundRequest(
+                $"CM-{memo.DocNum}", await ResolveSapUserCashierAsync(memo.UserSign),
+                Convert.ToDecimal(memo.DocTotal), memo.LicTradNum, memo.CardName, memo.Address, items);
+
+            return (req, baseEntry);
+        }
+
+        public async Task<InvoiceRequest> MapCancelledInvoice(int docEntry)
+        {
+            var inv = await _db.Oinv.AsNoTracking().FirstOrDefaultAsync(x => x.DocEntry == docEntry)
+                ?? throw new InvalidOperationException($"Invoice DocEntry '{docEntry}' was not found in SAP.");
+
+            if (inv.Canceled != "Y")
+                throw new InvalidOperationException($"Invoice {inv.DocNum} is not cancelled in SAP.");
+
+            // If part of it was already credited, refunding the whole invoice again would refund twice.
+            var hasLiveCreditMemo = await _db.Rin1.AsNoTracking()
+                .Join(_db.Orin.AsNoTracking().Where(o => o.Canceled == "N"), l => l.DocEntry, o => o.DocEntry, (l, o) => l)
+                .AnyAsync(l => l.BaseType == ArInvoiceObjType && l.BaseEntry == docEntry);
+            if (hasLiveCreditMemo)
+                throw new InvalidOperationException(
+                    $"Invoice {inv.DocNum} is cancelled but also has a credit memo against it. Refunding both would refund twice. Needs a manual decision.");
+
+            var lines = await _db.Inv1.AsNoTracking()
+                .Where(l => l.DocEntry == docEntry)
+                .OrderBy(l => l.LineNum)
+                .ToListAsync();
+            if (lines.Count == 0)
+                throw new InvalidOperationException($"Invoice {inv.DocNum} has no lines.");
+
+            var items = lines.Select(l => new RefundLine(
+                l.LineNum, l.Dscription, l.ItemCode, l.UnitMsr,
+                Convert.ToDecimal(l.Quantity), Convert.ToDecimal(l.Price),
+                Convert.ToDecimal(l.LineTotal), Convert.ToDecimal(l.GTotal), l.VatGroup)).ToList();
+
+            return BuildRefundRequest(
+                $"CXL-{inv.DocNum}", await ResolveSapUserCashierAsync(inv.UserSign),
+                Convert.ToDecimal(inv.DocTotal), inv.LicTradNum, inv.CardName, inv.Address, items);
+        }
+
+        private InvoiceRequest BuildRefundRequest(string invoiceNumber, string cashier, decimal docTotal,
+            string? rawTaxId, string? cardName, string? address, List<RefundLine> lines)
+        {
+            var taxId = rawTaxId?.Trim();
+
+            var req = new InvoiceRequest
+            {
+                DateAndTimeOfIssue = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss.fff"),
+                InvoiceType = "Normal",
+                TransactionType = "Refund",
+                InvoiceNumber = invoiceNumber,
+                Cashier = cashier
+            };
+
+            foreach (var l in lines)
+            {
+                // Amounts stay positive: the sandbox accepted a positive Normal + Refund (NR) receipt.
+                if (l.Quantity <= 0) throw new InvalidOperationException($"Line {l.LineNum}: quantity must be positive.");
+                if (Math.Abs(l.Price * l.Quantity - l.Net) > 0.02m)
+                    throw new InvalidOperationException($"Line {l.LineNum}: price x quantity does not match line total.");
+
+                var vg = l.VatGroup?.Trim() ?? "";
+                if (!_labels.TryGetValue(vg, out var label))
+                    throw new InvalidOperationException($"No SDC tax label configured for SAP tax code '{vg}' (line {l.LineNum}).");
+
+                req.Items.Add(new ItemDto
+                {
+                    Name = l.Description ?? l.ItemCode ?? "Item",
+                    Quantity = l.Quantity,
+                    Labels = { label },
+                    UnitPriceTaxExcluded = l.Price,
+                    TaxableAmount = R(l.Net),
+                    UnitPrice = R(l.Gross / l.Quantity),
+                    TotalAmount = R(l.Gross),
+                    ItemAdditionalFields = { ["unit"] = l.Unit ?? "unit", ["itemCode"] = l.ItemCode ?? "" }
+                });
+            }
+
+            var total = req.Items.Sum(i => i.TotalAmount);
+            if (Math.Abs(total - docTotal) > 0.05m)
+                throw new InvalidOperationException($"Line totals ({total}) differ from SAP document total ({docTotal}): header discount or rounding?");
+
+            // Same placeholder as sales until ERS confirms the refund payment type
+            req.Payment.Add(new PaymentDto { Amount = total, PaymentType = "Other" });
+
+            if (!string.IsNullOrEmpty(taxId))
+            {
+                req.InvoiceCategory = "B2B";
+                req.BuyerId = taxId;
+                req.InvoiceAdditionalFields = new()
+                {
+                    ["buyerName"] = cardName ?? "",
+                    ["buyerAddress"] = (address ?? "").Replace("\r\n", ", ").Replace("\n", ", ")
+                };
+            }
+            return req;
+        }
+
+        /// <summary>Cashier for refunds: the SAP user who posted the document (the EMA audit table is keyed by invoice, not credit memo).</summary>
+        private async Task<string> ResolveSapUserCashierAsync(short? userSign)
+        {
+            var sapUser = await _db.Ousrs.AsNoTracking()
+                .Where(u => u.Userid == userSign)
+                .Select(u => new { u.UserCode, u.UName })
+                .FirstOrDefaultAsync();
+
+            if (sapUser != null && !string.Equals(sapUser.UserCode?.Trim(), "EMA", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrWhiteSpace(sapUser.UName)) return sapUser.UName.Trim();
+                if (!string.IsNullOrWhiteSpace(sapUser.UserCode)) return sapUser.UserCode.Trim();
+            }
+
+            return _labels.TryGetValue("DefaultCashier", out var fallback) && !string.IsNullOrWhiteSpace(fallback)
+                ? fallback
+                : "MacMobile";
+        }
+
         private async Task<string> ResolveCashierAsync(Oinv invoice)
         {
             var docEntryStr = invoice.DocEntry.ToString();
@@ -197,9 +359,9 @@ namespace ERS_Intergration.Services
             var sapUser = await _db.Ousrs.AsNoTracking()
                 .Where(u => u.Userid == invoice.UserSign)
                 .Select(u => new { u.UserCode, u.UName })
-                .FirstOrDefaultAsync(); 
+                .FirstOrDefaultAsync();
 
-    if (sapUser != null && !string.Equals(sapUser.UserCode?.Trim(), "EMA", StringComparison.OrdinalIgnoreCase))
+            if (sapUser != null && !string.Equals(sapUser.UserCode?.Trim(), "EMA", StringComparison.OrdinalIgnoreCase))
             {
                 if (!string.IsNullOrWhiteSpace(sapUser.UName))
                     return sapUser.UName.Trim();

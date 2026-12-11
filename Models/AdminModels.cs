@@ -1,8 +1,11 @@
+using System.ComponentModel.DataAnnotations;
+
 namespace ERS_Intergration.Models
 {
     /// <summary>Small key/value table: pause switches and worker heartbeats.</summary>
     public class AppSetting
     {
+        [Key]
         public string Key { get; set; } = "";
         public string Value { get; set; } = "";
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;

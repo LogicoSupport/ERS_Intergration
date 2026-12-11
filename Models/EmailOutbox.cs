@@ -31,7 +31,7 @@ namespace ERS_Intergration.Models
         public string? ToAddress { get; set; }
         public string? LastError { get; set; }
         public string? MessageId { get; set; }
-
+        public string? OverrideToAddress { get; set; }
         public uint Version { get; set; }   // Postgres xmin concurrency token
     }
 }

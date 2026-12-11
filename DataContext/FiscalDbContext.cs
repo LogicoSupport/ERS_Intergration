@@ -9,6 +9,8 @@ namespace ERS_Intergration.DataContext
 
         public DbSet<FiscalInvoice> FiscalInvoices => Set<FiscalInvoice>();
         public DbSet<EmailOutbox> EmailOutbox => Set<EmailOutbox>();
+        public DbSet<AppSetting> AppSetting => Set<AppSetting>();
+        public DbSet<AuditLog> AuditLog => Set<AuditLog>();
 
         protected override void OnModelCreating(ModelBuilder b)
         {

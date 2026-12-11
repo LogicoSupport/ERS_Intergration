@@ -6,13 +6,14 @@ using Microsoft.Extensions.Options;
 namespace ERS_Intergration.Services
 {
     /// <summary>
-    /// One sweep = (1) queue new SAP invoices, (2) queue cancellations of already-signed invoices,
+    /// One sweep = (1) queue new SAP invoices, (2) queue refunds (SAP credit memos, and invoices cancelled after signing) for already-signed invoices,
     /// (3) send everything that is due. The actual SDC call, locking and response handling stay in FiscalisationService.
     /// </summary>
     public class AutoPushService
     {
         private const string Sys = "EMA";
         private const int ArInvoice = 13;
+        private const int ArCreditMemo = 14;
         private static readonly int[] BackoffMinutes = { 1, 5, 15, 60, 240 };
 
         private readonly SapDbContext _sap;
@@ -37,13 +38,13 @@ namespace ERS_Intergration.Services
         public async Task RunOnceAsync(CancellationToken ct)
         {
             var queued = await QueueNewInvoicesAsync(ct);
-            var cancels = await QueueCancellationsAsync(ct);
+            var refunds = await QueueRefundsAsync(ct);
             var (done, failed) = await ProcessDueAsync(ct);
 
-            if (queued + cancels + done + failed > 0)
+            if (queued + refunds + done + failed > 0)
                 _log.LogInformation(
-                    "Auto-push: queued {Queued} invoice(s) and {Cancels} cancellation(s); {Done} done, {Failed} not completed",
-                    queued, cancels, done, failed);
+                    "Auto-push: queued {Queued} invoice(s) and {Refunds} refund(s); {Done} done, {Failed} not completed",
+                    queued, refunds, done, failed);
         }
 
         // 1. New invoices ---------------------------------------------------------------------------------
@@ -104,36 +105,124 @@ namespace ERS_Intergration.Services
             return added;
         }
 
-        // 2. Cancelled after fiscalisation ---------------------------------------------------------------
+        // 2. Refunds ---------------------------------------------------------------------------------------
+        // A refund row is a NormalRefund. SourceReference == RequestId:
+        //   "CM-<ORIN.DocEntry>"   a posted A/R credit memo (full or partial)      SapObjType 14
+        //   "CXL-<OINV.DocEntry>"  an invoice cancelled in SAP after it was signed  SapObjType 13
+        // Off unless AutoPush:RefundsEnabled is true, so nothing refund-related reaches the SDC by accident.
 
-        private async Task<int> QueueCancellationsAsync(CancellationToken ct)
+        private async Task<int> QueueRefundsAsync(CancellationToken ct)
         {
-            var from = Max(StartFrom, DateTime.Today.AddDays(-_opt.CancellationLookbackDays));
+            if (!_opt.RefundsEnabled) return 0;
 
+            var from = Max(StartFrom, DateTime.Today.AddDays(-_opt.CancellationLookbackDays));
+            var now = DateTime.UtcNow;
+
+            var added = await QueueCreditMemosAsync(from, now, ct);
+            added += await QueueCancelledInvoicesAsync(from, now, ct);
+            if (added == 0) return 0;
+
+            try { await _db.SaveChangesAsync(ct); }
+            catch (DbUpdateException ex)
+            {
+                _log.LogWarning(ex, "Queueing refunds hit a conflict; will retry next sweep");
+                _db.ChangeTracker.Clear();
+                return 0;
+            }
+            return added;
+        }
+
+        private async Task<int> QueueCreditMemosAsync(DateTime from, DateTime now, CancellationToken ct)
+        {
+            // Canceled == "N" skips cancelled credit memos and SAP's own cancellation documents ('C')
+            var memos = await _sap.Orin.AsNoTracking()
+                .Where(x => x.Canceled == "N" && x.CreateDate >= from)
+                .OrderBy(x => x.DocEntry)
+                .Select(x => new { x.DocEntry, x.DocNum })
+                .ToListAsync(ct);
+            if (memos.Count == 0) return 0;
+
+            var entries = memos.Select(m => m.DocEntry).ToList();
+            var refs = entries.Select(e => $"CM-{e}").ToList();
+
+            var known = (await _db.FiscalInvoices.AsNoTracking()
+                .Where(f => f.SourceSystem == Sys && f.DocType == FiscalDocType.NormalRefund && refs.Contains(f.SourceReference))
+                .Select(f => f.SourceReference)
+                .ToListAsync(ct)).ToHashSet();
+
+            var lineRows = await _sap.Rin1.AsNoTracking()
+                .Where(l => entries.Contains(l.DocEntry))
+                .Select(l => new { l.DocEntry, l.BaseType, l.BaseEntry })
+                .ToListAsync(ct);
+            var baseOf = lineRows
+                .GroupBy(l => l.DocEntry)
+                .ToDictionary(g => g.Key, g => InvoiceMapper.SingleInvoiceBase(g.Select(l => (l.BaseType, l.BaseEntry))));
+
+            var baseRefs = baseOf.Values.Where(b => b != null).Select(b => b!.Value.ToString()).Distinct().ToList();
+            var signed = (await _db.FiscalInvoices.AsNoTracking()
+                .Where(f => f.SourceSystem == Sys && f.DocType == FiscalDocType.NormalSale
+                         && f.Status == FiscalStatus.Signed && baseRefs.Contains(f.SourceReference))
+                .Select(f => f.SourceReference)
+                .ToListAsync(ct)).ToHashSet();
+
+            var added = 0;
+            foreach (var m in memos)
+            {
+                var sref = $"CM-{m.DocEntry}";
+                if (known.Contains(sref)) continue;
+
+                // Based on an invoice that is not signed (yet, or never fiscalised): nothing to refer to, wait.
+                // No single base invoice at all: queue it anyway so the mapper flags it as NeedsReview and a human sees it.
+                baseOf.TryGetValue(m.DocEntry, out var baseEntry);
+                if (baseEntry != null && !signed.Contains(baseEntry.Value.ToString())) continue;
+
+                _db.FiscalInvoices.Add(new FiscalInvoice
+                {
+                    SourceSystem = Sys,
+                    SourceReference = sref,
+                    SapObjType = ArCreditMemo,
+                    SapDocEntry = m.DocEntry,
+                    SapDocNum = Convert.ToInt32(m.DocNum),
+                    DocType = FiscalDocType.NormalRefund,
+                    RequestId = sref,
+                    RequestJson = "",
+                    Status = FiscalStatus.Queued,
+                    NextAttemptAt = now.AddMinutes(_opt.SettleMinutes),
+                    UpdatedAt = now
+                });
+                if (baseEntry != null)
+                    _log.LogWarning("Credit memo {DocNum} found for a fiscalised invoice; refund queued for ERS", m.DocNum);
+                added++;
+            }
+            return added;
+        }
+
+        private async Task<int> QueueCancelledInvoicesAsync(DateTime from, DateTime now, CancellationToken ct)
+        {
             var cancelled = await _sap.Oinv.AsNoTracking()
                 .Where(x => x.Canceled == "Y" && x.UpdateDate >= from)
                 .Select(x => new { x.DocEntry, x.DocNum })
                 .ToListAsync(ct);
             if (cancelled.Count == 0) return 0;
 
-            var refs = cancelled.Select(c => c.DocEntry.ToString()).ToList();
-            var rows = await _db.FiscalInvoices.AsNoTracking()
-                .Where(f => f.SourceSystem == Sys && refs.Contains(f.SourceReference)
-                         && (f.DocType == FiscalDocType.NormalSale || f.DocType == FiscalDocType.Cancellation))
-                .Select(f => new { f.SourceReference, f.DocType, f.Status })
-                .ToListAsync(ct);
+            var saleRefs = cancelled.Select(c => c.DocEntry.ToString()).ToList();
+            var refundRefs = cancelled.Select(c => $"CXL-{c.DocEntry}").ToList();
 
-            var signed = rows.Where(r => r.DocType == FiscalDocType.NormalSale && r.Status == FiscalStatus.Signed)
-                             .Select(r => r.SourceReference).ToHashSet();
-            var haveCancel = rows.Where(r => r.DocType == FiscalDocType.Cancellation)
-                                 .Select(r => r.SourceReference).ToHashSet();
+            var signed = (await _db.FiscalInvoices.AsNoTracking()
+                .Where(f => f.SourceSystem == Sys && f.DocType == FiscalDocType.NormalSale
+                         && f.Status == FiscalStatus.Signed && saleRefs.Contains(f.SourceReference))
+                .Select(f => f.SourceReference)
+                .ToListAsync(ct)).ToHashSet();
+            var known = (await _db.FiscalInvoices.AsNoTracking()
+                .Where(f => f.SourceSystem == Sys && f.DocType == FiscalDocType.NormalRefund && refundRefs.Contains(f.SourceReference))
+                .Select(f => f.SourceReference)
+                .ToListAsync(ct)).ToHashSet();
 
-            var now = DateTime.UtcNow;
             var added = 0;
             foreach (var c in cancelled)
             {
-                var sref = c.DocEntry.ToString();
-                if (!signed.Contains(sref) || haveCancel.Contains(sref)) continue;
+                var sref = $"CXL-{c.DocEntry}";
+                if (!signed.Contains(c.DocEntry.ToString()) || known.Contains(sref)) continue;
 
                 _db.FiscalInvoices.Add(new FiscalInvoice
                 {
@@ -142,24 +231,15 @@ namespace ERS_Intergration.Services
                     SapObjType = ArInvoice,
                     SapDocEntry = c.DocEntry,
                     SapDocNum = Convert.ToInt32(c.DocNum),
-                    DocType = FiscalDocType.Cancellation,
-                    RequestId = $"CXL-{c.DocEntry}",
+                    DocType = FiscalDocType.NormalRefund,
+                    RequestId = sref,
                     RequestJson = "",
                     Status = FiscalStatus.Queued,
                     NextAttemptAt = now,
                     UpdatedAt = now
                 });
-                _log.LogWarning("Invoice {DocNum} was cancelled in SAP after it was fiscalised; cancellation queued for ERS", c.DocNum);
+                _log.LogWarning("Invoice {DocNum} was cancelled in SAP after it was fiscalised; refund queued for ERS", c.DocNum);
                 added++;
-            }
-            if (added == 0) return 0;
-
-            try { await _db.SaveChangesAsync(ct); }
-            catch (DbUpdateException ex)
-            {
-                _log.LogWarning(ex, "Queueing cancellations hit a conflict; will retry next sweep");
-                _db.ChangeTracker.Clear();
-                return 0;
             }
             return added;
         }
@@ -219,9 +299,51 @@ namespace ERS_Intergration.Services
             var docNum = Convert.ToInt32(row.SapDocNum);
 
             FiscalInvoice result;
-            if (row.DocType == FiscalDocType.Cancellation)
+            if (row.DocType == FiscalDocType.NormalRefund)
             {
-                result = await _fiscal.SubmitCancellationAsync(row);
+                // A credit memo cancelled in SAP before we sent it: nothing to refund
+                if (row.SapObjType == ArCreditMemo)
+                {
+                    var memoState = await _sap.Orin.AsNoTracking()
+                        .Where(x => x.DocEntry == docEntry)
+                        .Select(x => x.Canceled)
+                        .FirstOrDefaultAsync(ct);
+                    if (memoState == "Y" || memoState == "C")
+                    {
+                        row.Status = FiscalStatus.Skipped;
+                        row.ErrorCode = "CANCELLED_BEFORE_SEND";
+                        row.ErrorMessage = "Credit memo cancelled in SAP before it was sent.";
+                        row.NextAttemptAt = null;
+                        row.UpdatedAt = DateTime.UtcNow;
+                        await _db.SaveChangesAsync(ct);
+                        return FiscalStatus.Skipped;
+                    }
+
+                    // A credit memo that is not copied from any A/R invoice (price adjustment, goodwill credit, an old
+                    // invoice, ...) has no signed invoice to refer to, so there is nothing to refund in ERS. That is normal
+                    // business, not a failure: record it as Skipped so the dashboard stays clean.
+                    var lineBases = await _sap.Rin1.AsNoTracking()
+                        .Where(l => l.DocEntry == docEntry)
+                        .Select(l => new { l.BaseType, l.BaseEntry })
+                        .ToListAsync(ct);
+                    if (!lineBases.Any(l => l.BaseType == ArInvoice && l.BaseEntry != null))
+                    {
+                        row.Status = FiscalStatus.Skipped;
+                        row.ErrorCode = "NO_BASE_INVOICE";
+                        row.ErrorMessage = "Credit memo is not linked to an A/R invoice, so there is nothing to refund in ERS.";
+                        row.NextAttemptAt = null;
+                        row.UpdatedAt = DateTime.UtcNow;
+                        await _db.SaveChangesAsync(ct);
+                        return FiscalStatus.Skipped;
+                    }
+                }
+
+                result = await _fiscal.SubmitRefundAsync(row);
+            }
+            else if (row.DocType != FiscalDocType.NormalSale)
+            {
+                // Old Cancellation rows (and CreditNote/DebitNote) are superseded by NormalRefund; never send them
+                throw new InvalidOperationException($"Doc type {row.DocType} is not sent automatically any more (superseded by NormalRefund).");
             }
             else
             {

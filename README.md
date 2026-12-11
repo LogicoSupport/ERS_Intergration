@@ -17,8 +17,8 @@ Middleware between Logico's invoicing systems (EMA on SAP Business One, and Macm
 Every sale must be signed by the SDC before the customer receives the invoice. This service does four jobs:
 
 1. **Push API.** EMA and Macmobile call `POST /api/fiscal/invoices` with a finished invoice. The API validates it, has the SDC sign it, stores the result and returns the SDC number, verification URL, QR code and receipt text.
-2. **Auto-push.** A background worker discovers new EMA invoices in SAP, fiscalises them with retries and backoff, and detects invoices cancelled in SAP.
-3. **Invoice email.** A second background worker emails the signed invoice to the customer through Microsoft Graph.
+2. **Auto-push.** A background worker discovers new EMA invoices in SAP, fiscalises them with retries and backoff, and sends refunds (SAP credit memos and invoices cancelled after signing) to the SDC as Normal Refund receipts.
+3. **Invoice email.** A second background worker emails the signed invoice (or refund receipt) to the customer through Microsoft Graph.
 4. **Admin API.** An authenticated API for a management UI: see what is queued, pending, failed or stuck, retry or skip invoices, resend emails (optionally to a corrected address), pause the workers, and review an audit trail. No code change, restart or manual database edit is needed for day-to-day operation.
 
 The push endpoint does **not** read SAP: it trusts the payload after arithmetic checks. Auto-push and the legacy manual endpoint **do** read SAP.
@@ -43,8 +43,8 @@ The push endpoint does **not** read SAP: it trusts the payload after arithmetic 
 | `FiscalController` | Push API for EMA/Macmobile, protected by `ApiKeyFilter`. |
 | `FiscalisationService` | The only code that talks to the SDC. Builds requests, takes the SDC lock, stores responses, recovers Pending rows. |
 | `PendingRecoveryWorker` | Asks the SDC (read-only) what happened to invoices stuck in Pending. |
-| `AutoPushWorker` / `AutoPushService` | Discovers EMA invoices in SAP, queues them, sends them, queues cancellations. |
-| `InvoiceEmailWorker` / `InvoiceEmailService` | Queues an email per signed invoice and sends it. Runs separately so a slow mail server can never delay fiscalisation. |
+| `AutoPushWorker` / `AutoPushService` | Discovers EMA invoices in SAP, queues them, sends them, queues refunds (credit memos and post-signing cancellations). |
+| `InvoiceEmailWorker` / `InvoiceEmailService` | Queues an email per signed invoice or refund and sends it. Runs separately so a slow mail server can never delay fiscalisation. |
 | `AdminController` / `AdminService` | Operations API. |
 | `AdminAuthController` / `LdapAuthService` / `TokenService` | AD sign-in, JWT issue. |
 | `RuntimeSettings` | Pause switches and worker heartbeats stored in the database. |
@@ -63,7 +63,7 @@ The push endpoint does **not** read SAP: it trusts the payload after arithmetic 
 | `Pending` | Sent to the SDC but no answer (timeout, dropped connection). It may already be signed: never resend. `PendingRecoveryWorker` checks the SDC first. | No |
 | `Signed` | The SDC signed it. QR code and journal are stored. | Yes |
 | `Failed` | The SDC refused it, or confirmed it never received it. Safe to resend; auto-push retries with backoff. | No |
-| `Skipped` | Cancelled in SAP before it was sent (`CANCELLED_BEFORE_SEND`), or skipped by an operator (`MANUAL_SKIP`). Never fiscalised. | Yes |
+| `Skipped` | Cancelled in SAP before it was sent (`CANCELLED_BEFORE_SEND`), a credit memo not linked to any invoice so there is nothing to refund (`NO_BASE_INVOICE`), or skipped by an operator (`MANUAL_SKIP`). Never sent to the SDC. | Yes |
 | `NeedsReview` | Auto-push gave up (max attempts, or bad data such as a missing tax label), or a recovery response could not be read. A person must look. | No |
 
 ```
@@ -73,11 +73,11 @@ The push endpoint does **not** read SAP: it trusts the payload after arithmetic 
                           |                           |                                  '--> NeedsReview (answer unreadable)
                           |                           '-- refused ----> Failed --backoff--> Queued/sent again --> ... --> NeedsReview
                           '-- cancelled in SAP before sending --> Skipped
- Signed, then cancelled in SAP --> a Cancellation row is queued (see 7.4)
+ Signed, then credited or cancelled in SAP --> a NormalRefund row is queued (see 7.4)
 ```
 
 ### 3.2 `FiscalDocType`
-`NormalSale` (used for all sales), `Cancellation` (queued when a signed invoice is cancelled in SAP), and `NormalRefund`, `DebitNote`, `CreditNote` (reserved, not used).
+`NormalSale` (all sales) and `NormalRefund` (all refunds: SAP credit memos and invoices cancelled after signing; sent as `invoiceType="Normal"`, `transactionType="Refund"`, which the SDC issues as an `NR` receipt referencing the original signed invoice). `Cancellation`, `DebitNote` and `CreditNote` are reserved and **never sent**: sandbox `v4/invoices` rejected those `invoiceType` values with code `2805`. A row of one of those types (for example an old `Cancellation` row) ends in `NeedsReview` instead of being sent.
 
 ### 3.3 `EmailStatus` (table `EmailOutbox`)
 
@@ -223,7 +223,7 @@ An empty or `null` SDC answer is "cannot tell", never "not found", because the l
 SAP `OINV` rows with `CreateDate >= max(StartFromDate, today - LookbackDays)` and `Canceled = 'N'` (this also excludes SAP's own cancellation documents, which carry `'C'`) that have no `FiscalInvoices` row get a `Queued` row: `SourceSystem=EMA`, `SourceReference=DocEntry`, `RequestId=INV-<DocEntry>`, due in `SettleMinutes`. The settle delay stops quick cashier cancellations from being fiscalised.
 
 ### 7.2 Send what is due
-Rows with `SourceSystem=EMA`, `NextAttemptAt <= now` and status `Queued` or `Failed` (oldest first, up to `BatchSize`). For each sale, SAP is checked again: if it was cancelled in the meantime the row becomes `Skipped` (`CANCELLED_BEFORE_SEND`) and nothing is sent. Otherwise `FiscalisationService.SubmitSaleAsync` does the SDC call, locking and response handling.
+Rows with `SourceSystem=EMA`, `NextAttemptAt <= now` and status `Queued` or `Failed` (oldest first, up to `BatchSize`). For each row SAP is checked again: if the sale (or the credit memo, for a refund) was cancelled in the meantime the row becomes `Skipped` (`CANCELLED_BEFORE_SEND`) and nothing is sent. Otherwise `FiscalisationService.SubmitSaleAsync` (sales) or `SubmitRefundAsync` (refunds) does the SDC call, locking and response handling.
 
 | Result | What happens |
 |---|---|
@@ -240,8 +240,33 @@ Error bookkeeping uses a conditional bulk update so it can never overwrite a row
 ### 7.3 Pending rows are not retried by auto-push
 Only `Queued` and `Failed` rows are sent. A `Pending` row is never resent, because it may already be signed.
 
-### 7.4 Cancellations after signing
-SAP invoices with `Canceled = 'Y'` and `UpdateDate >= max(StartFromDate, today - CancellationLookbackDays)` whose `NormalSale` row is `Signed` and which have no `Cancellation` row get a `Cancellation` row (`RequestId=CXL-<DocEntry>`, due immediately). A warning is logged. The row is then sent through `FiscalisationService.SubmitCancellationAsync`. Cancellation handling is covered by the release conditions in section 20.
+### 7.4 Refunds: credit memos and cancellations after signing
+
+Refunds are **off** unless `AutoPush:RefundsEnabled` is `true` (default `false`, so nothing refund-related can reach the SDC by accident). In SAP, cancelling an invoice and crediting an invoice are different: a cancellation sets `OINV.Canceled = 'Y'` and always covers the whole invoice, while a credit memo (`ORIN` / `RIN1`) can credit all or part of it and leaves the invoice un-cancelled. So refunds come from two sources, both stored as `DocType = NormalRefund`:
+
+| Source | Found by | `SourceReference` = `RequestId` | `SapObjType` | Due |
+|---|---|---|---|---|
+| Credit memo (full or partial) | `ORIN.Canceled = 'N'` and `CreateDate >= max(StartFromDate, today - CancellationLookbackDays)`, whose lines (`RIN1.BaseType = 13`, `BaseEntry`) point at an invoice with a `Signed` `NormalSale` row | `CM-<ORIN.DocEntry>` | 14 | after `SettleMinutes` |
+| Invoice cancelled after signing | `OINV.Canceled = 'Y'` and `UpdateDate >= max(StartFromDate, today - CancellationLookbackDays)`, with a `Signed` `NormalSale` row and no refund row yet | `CXL-<OINV.DocEntry>` | 13 | immediately |
+
+A credit memo whose base invoice is not signed (yet) is not queued; it is picked up on a later sweep once the invoice is signed, as long as it is still inside the lookback window. A credit memo with no single base invoice is queued straight away so it can be classified (below).
+
+**Before sending**
+- Credit memo cancelled in SAP in the meantime: `Skipped` (`CANCELLED_BEFORE_SEND`).
+- Credit memo with no line copied from an A/R invoice (a price adjustment, goodwill credit, credit for an old invoice): `Skipped` with `ErrorCode = NO_BASE_INVOICE`. There is nothing in ERS to refund against, and it is not an error, so it is kept out of the failure counts. If accounting decides such a credit needs a fiscal document, it must be handled by hand in the ERS portal.
+- Credit memo whose lines come from different invoices, or only some lines from an invoice: `NeedsReview` (`MAPPING`, "not based on one single A/R invoice"). A person decides.
+- Invoice cancelled in SAP that also has a live credit memo against it: `NeedsReview` (refunding both would refund twice).
+
+**What is sent** (`InvoiceMapper.MapCreditMemo` / `MapCancelledInvoice`, then `FiscalisationService.SubmitRefundAsync`)
+- `InvoiceType = Normal`, `TransactionType = Refund`, and `ReferentDocumentNumber` = the `SdcInvoiceNumber` of the signed original. Nothing is sent unless that original is `Signed`.
+- Lines: `RIN1` for a credit memo (so a partial credit refunds only the credited lines); the original invoice lines (`INV1`) for a cancellation. Same price, VAT and tax-label checks as sales. Amounts are positive.
+- Payment: one `Other` payment equal to the total (placeholder, as for sales). B2B buyer details are copied from the SAP document.
+- Cashier: the SAP user who posted the document (the EMA audit table is keyed by invoice, not credit memo), else `TaxLabels:DefaultCashier`, else `MacMobile`.
+- `InvoiceNumber` is `CM-<DocNum>` or `CXL-<DocNum>`; the issue time is the time of sending.
+
+Results are handled exactly like sales (7.2): `Signed`, `Pending` (recovery worker), refused (`Failed`, backoff, then `NeedsReview`). Recovery of a `Pending` refund uses the same `RequestId` lookup (see section 6 and KB-02).
+
+**Not guarded yet:** the total of all refunds against one invoice is not compared with the invoice total (KB-18). Refund rows cannot be retried or skipped from the admin UI yet (KB-19). See `Known_bugs.md` (KB-01) for what is still to be confirmed with ERS.
 
 ---
 
@@ -249,16 +274,16 @@ SAP invoices with `Canceled = 'Y'` and `UpdateDate >= max(StartFromDate, today -
 
 `InvoiceEmailWorker` runs every `Email:IntervalSeconds` (minimum 10). It refuses to start if `Email:Enabled` is false or `AutoPush:StartFromDate` is empty.
 
-**Queueing.** Every `Signed` EMA `NormalSale` with `SdcDateTime >= StartFromDate` (midnight Eswatini time) gets exactly one `EmailOutbox` row (unique on source system, reference and doc type), oldest first, up to 200 per sweep.
+**Queueing.** Every `Signed` EMA `NormalSale` or `NormalRefund` with `SdcDateTime >= StartFromDate` (midnight Eswatini time) gets exactly one `EmailOutbox` row (unique on source system, reference and doc type), oldest first, up to 200 per sweep.
 
 **Sending.** Rows in `Pending`, `Failed` or `NoAddress` that are due, up to `Email:BatchSize` per sweep. For each row:
 
 1. The fiscal row must be `Signed`.
-2. **Cancelled invoices are never emailed.** If SAP shows the invoice as cancelled (`Canceled <> 'N'`) or a `Cancellation` row exists, the email is marked `Skipped`.
-3. **Recipient:** an `OverrideToAddress` entered in the admin UI wins; otherwise the SAP invoice e-mail (`OINV.E_Mail`), split on `; , space` and newlines, validated and de-duplicated.
+2. **Cancelled invoices are never emailed.** For a sale: if SAP shows the invoice as cancelled (`Canceled <> 'N'`) or its `CXL-` refund row exists, the email is marked `Skipped`. A refund email is not subject to this check (the cancellation is the reason for it); instead the signed original invoice must be found, and the refund is sent to that invoice's customer.
+3. **Recipient:** an `OverrideToAddress` entered in the admin UI wins; otherwise the SAP invoice e-mail (`OINV.E_Mail`; for a refund, the address on the original invoice), split on `; , space` and newlines, validated and de-duplicated.
 4. No recipient (and not in test mode) = `NoAddress`: no attempt is used up; SAP is checked again after 4 hours, so addresses added later by MasterData are picked up.
 5. **Test mode** (`Email:RedirectAllTo` set): everything goes to that one address, with the subject prefixed `[TEST for <intended recipients>]`.
-6. The message is rendered from `Templates/InvoiceEmail.html` and sent with Microsoft Graph (application permission `Mail.Send`) from `Email:SenderEmail`, optionally blind-copied to `Email:BccAddress`.
+6. The message is rendered from `Templates/InvoiceEmail.html` (sales) or `Templates/InvoiceRefundEmail.html` (refunds: "Refund receipt" wording, amber accent, shows the original invoice and the reason) and sent with Microsoft Graph (application permission `Mail.Send`) from `Email:SenderEmail`, optionally blind-copied to `Email:BccAddress`.
 7. Success: `Sent`, with `SentAt`, `ToAddress` and Graph `MessageId`.
 
 **Failures.** Attempts increase; retry after 5, 30, 120, 360, 720, then 1440 minutes; after `MaxAttempts` (default 8) the row is `GaveUp`.
@@ -291,7 +316,7 @@ All endpoints except login need `Authorization: Bearer <token>`. Every action re
 Each invoice and email carries server-computed flags (`canRetry`, `canSkip`, `canRecheck`, `canResend`) and a plain-English `hint`; the UI only has to obey them.
 
 ### 9.1 Rules the server enforces
-- **Retry / skip** apply only to EMA `NormalSale` rows. Retry sets `Queued`, `Attempts=0`, due now. Skip needs a reason and sets `Skipped` / `MANUAL_SKIP`. A `NeedsReview` row that holds an unreadable SDC response is **neither retried nor skipped**: the SDC may have signed it and it needs a manual check.
+- **Retry / skip** apply only to EMA `NormalSale` rows (refund rows are not covered yet, see KB-19). Retry sets `Queued`, `Attempts=0`, due now. Skip needs a reason and sets `Skipped` / `MANUAL_SKIP`. A `NeedsReview` row that holds an unreadable SDC response is **neither retried nor skipped**: the SDC may have signed it and it needs a manual check.
 - **Re-check** applies only to `Pending`. If the SDC has no record the row becomes `Failed` and is queued for resend; if it has one the signed result is stored.
 - **Resend email:** not allowed for `Skipped`; a `Sent` email needs `confirmSent=true`; an address is validated before it is stored; attempts reset; `SentAt`, `ToAddress`, `MessageId` are cleared (their previous values are kept in the audit log).
 - **Bulk resend** touches only `Failed`, `GaveUp` and `NoAddress`, never `Sent` or `Skipped`.
@@ -309,14 +334,14 @@ Every manual action (retry, skip, recheck, resend, bulk resend, pause/resume) wr
 
 | Table | Purpose | Notes |
 |---|---|---|
-| `FiscalInvoices` | One row per fiscal document | Unique: (`SourceSystem`,`SourceReference`,`DocType`) and `RequestId`. Index on (`Status`,`NextAttemptAt`). `Status` stored as text. `RequestId` is `EMA-<ref>` / `MM-<ref>` for pushed invoices, `INV-<DocEntry>` / `CXL-<DocEntry>` for rows created by auto-push; max 32 characters (hashed if longer). Raw SDC response kept in `ResponseJson` as the source of truth. `Version` is the optimistic-concurrency token. |
+| `FiscalInvoices` | One row per fiscal document | Unique: (`SourceSystem`,`SourceReference`,`DocType`) and `RequestId`. Index on (`Status`,`NextAttemptAt`). `Status` stored as text. `RequestId` is `EMA-<ref>` / `MM-<ref>` for pushed invoices, `INV-<DocEntry>` for sales created by auto-push and `CM-<DocEntry>` / `CXL-<DocEntry>` for refunds (credit memo / cancelled invoice); max 32 characters (hashed if longer). Raw SDC response kept in `ResponseJson` as the source of truth. `Version` is the optimistic-concurrency token. |
 | `EmailOutbox` | One row per emailed invoice | Unique: (`SourceSystem`,`SourceReference`,`DocType`). Index on (`Status`,`NextAttemptAt`). `OverrideToAddress` = address set from the UI. `Version` maps to PostgreSQL `xmin`. |
 | `AppSetting` | Pause switches, heartbeats | Key/value. |
 | `AuditLog` | Manual actions | Index on `At`. |
 
 Append new enum values at the **end** of an enum so existing stored values never shift.
 
-SAP is accessed read-only through `SapDbContext` (`Oinv`: `DocEntry`, `DocNum`, `CardName`, `Email` (column `E_Mail`), `CreateDate`, `UpdateDate`, `Canceled`). Use a SQL login with read-only rights.
+SAP is accessed read-only through `SapDbContext` (`Oinv`: `DocEntry`, `DocNum`, `CardName`, `Email` (column `E_Mail`), `CreateDate`, `UpdateDate`, `Canceled`), `Inv1` (invoice lines), `Orin` (credit memo header: `DocEntry`, `DocNum`, `Canceled`, `CreateDate`, `UpdateDate`, `UserSign`, `CardName`, `LicTradNum`, `Address`, `DocTotal`) and `Rin1` (credit memo lines: `BaseType`, `BaseEntry`, `BaseLine`, item, quantity, price, `LineTotal`, `GTotal`, `VatGroup`). Use a SQL login with read-only rights.
 
 ---
 
@@ -336,7 +361,8 @@ Secrets (`Sdc:Pin`, `ApiKeys`, connection strings, `Email:ClientSecret`, `Jwt:Ke
 | `AutoPush:IntervalSeconds` | 30 (set explicitly) | Sweep interval. |
 | `AutoPush:SettleMinutes` | 5 | Delay before a new invoice is sent. |
 | `AutoPush:LookbackDays` | 3 | How far back to look for invoices without a fiscal row. |
-| `AutoPush:CancellationLookbackDays` | 30 | How far back to look for post-signing cancellations. |
+| `AutoPush:RefundsEnabled` | **false** | Master switch for refunds (7.4). Keep `false` in production until KB-01 is closed. Needs `AutoPush:Enabled=true` as well, because refunds are queued by the same worker. |
+| `AutoPush:CancellationLookbackDays` | 30 | How far back to look for post-signing cancellations and for credit memos. |
 | `AutoPush:BatchSize` | 50 | Rows per sweep. |
 | `AutoPush:MaxAttempts` | 6 | Then `NeedsReview`. |
 | `AutoPush:MaxConsecutiveFailures` | 5 | SDC-side failures in a row before a sweep stops. |
@@ -360,6 +386,8 @@ Secrets (`Sdc:Pin`, `ApiKeys`, connection strings, `Email:ClientSecret`, `Jwt:Ke
 | `Admin:AllowedOrigins` | none | Origins allowed to call the admin API from a browser. |
 | Connection strings | none | PostgreSQL (fiscal DB) and SAP; use the names `Program.cs` reads. |
 
+`Email:LogoUrl` must be an absolute `https://` address reachable from the internet (not an internal server address), and the image should be a white or light PNG on a transparent background about 72 px high: it is shown 36 px high on the dark header. Mail clients such as Outlook may hide linked images until the reader allows pictures; an embedded logo is listed in KB-17. Refund emails use a fixed amber accent colour instead of `Email:AccentColor`.
+
 ---
 
 ## 12. Source files required
@@ -371,29 +399,32 @@ Paths are relative to the project root `ERS_Intergration/`. **New** = added in t
 | `Program.cs` | root | Changed | Service registration, authentication, CORS, pipeline (section 13.5) |
 | `appsettings.json` | root | Changed | New sections (section 11) |
 | `ERS_Intergration.csproj` | root | Changed | Packages; copy email template to output (13.1) |
-| `AutoPushService.cs` | Services | New | Discovery, queueing, sending, cancellations |
+| `AutoPushService.cs` | Services | New (refund update) | Discovery, queueing, sending, refunds |
 | `AutoPushWorker.cs` | Services | New | Timer loop for auto-push (+ heartbeat/pause lines, 13.4) |
 | `AutoPushOptions.cs` | Services | New | `AutoPushOptions` and `EmailOptions` classes |
-| `InvoiceEmailService.cs` | Services | New (replace if an older copy exists) | Outbox queueing, recipient resolution, sending |
+| `InvoiceEmailService.cs` | Services | New (refund update) | Outbox queueing (sales and refunds), recipient resolution, sending |
 | `InvoiceEmailWorker.cs` | Services | New | Timer loop for email (+ heartbeat/pause lines) |
-| `InvoiceEmailRenderer.cs` | Services | New | Renders the HTML email and QR |
+| `InvoiceEmailRenderer.cs` | Services | New (refund update) | Renders the HTML email and QR; picks the sales or refund template |
 | `GraphEmailSender.cs` | Services | New | Microsoft Graph client (token cached, singleton) |
-| `CancellationRequestBuilder.cs` | Services | New | Builds the cancellation request for the SDC |
+| `CancellationRequestBuilder.cs` | Services | Superseded | Not used any more: refund requests are built by `InvoiceMapper`. Delete the file if it exists in the project |
 | `EmailAddressParser.cs` | Services | New | Shared address parsing/validation |
 | `RuntimeSettings.cs` | Services | New | Pause switches and heartbeats |
 | `AdminService.cs` | Services | New | All admin queries and actions |
 | `AdminAuth.cs` | Services | New | `LdapOptions`, `JwtOptions`, `LdapAuthService`, `TokenService`, `LoginThrottle` |
-| `FiscalisationService.cs` | Services | Changed | `SubmitCancellationAsync`, `RecoverOneAsync`, retry-safe `SendAsync` |
+| `FiscalisationService.cs` | Services | Changed | `SubmitRefundAsync` (replaces the cancellation methods), `RecoverPendingAsync`, `SendAsync` |
 | `ApiKeyFilter.cs` | Services | Existing | API-key authorisation for `/api/fiscal/*` |
-| `PendingRecoveryWorker.cs`, `SdcClient`, `InvoiceMapper` | Services | Existing | Recovery sweep, SDC HTTP client, SAP-to-SDC mapping |
+| `PendingRecoveryWorker.cs`, `SdcClient` | Services | Existing | Recovery sweep, SDC HTTP client |
+| `InvoiceMapper.cs` | Services | Changed | SAP-to-SDC mapping; adds `MapCreditMemo`, `MapCancelledInvoice`, `SingleInvoiceBase` |
 | `FiscalController.cs` | Controllers | Existing | Push API |
 | `AdminController.cs` | Controllers | New | `AdminAuthController` and `AdminController` |
 | `FiscalInvoice.cs` | Models | Changed | `NextAttemptAt`, `ErrorCode`, enum values |
 | `EmailOutbox.cs` | Models | New (+`OverrideToAddress`) | Outbox entity and `EmailStatus` |
 | `AdminModels.cs` | Models | New | `AppSetting`, `AuditLog`, DTOs, request/response records |
+| `SapRefundEntities.cs` | Models | New | Minimal `Orin` / `Rin1` entities (credit memo header and lines) |
 | `FiscalDbContext.cs` | DataContext | Changed | New DbSets and mappings |
-| `SapDbContext.cs` | DataContext | Changed | `Oinv` fields used (section 10) |
-| `InvoiceEmail.html` | Templates | New | Email template |
+| `SapDbContext.cs` | DataContext | Changed | `Oinv` / `Inv1` / `Orin` / `Rin1` fields used (section 10) |
+| `InvoiceEmail.html` | Templates | New | Sales email template |
+| `InvoiceRefundEmail.html` | Templates | New | Refund email template |
 | `01_admin_tables.sql` | Sql | New | Admin tables and `OverrideToAddress` column |
 
 **NuGet packages (new):** `Azure.Identity`, `QRCoder`, `Microsoft.AspNetCore.Authentication.JwtBearer`, `Novell.Directory.Ldap.NETStandard`. Use package versions matching the target framework. Install only `Novell.Directory.Ldap.NETStandard`: if the older `Novell.Directory.Ldap` package is also referenced the compiler reports duplicate types (`dotnet remove package Novell.Directory.Ldap`).
@@ -414,18 +445,21 @@ dotnet add package Novell.Directory.Ldap.NETStandard
   <None Update="Templates\InvoiceEmail.html">
     <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
   </None>
+  <None Update="Templates\InvoiceRefundEmail.html">
+    <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+  </None>
 </ItemGroup>
 ```
 
 ### 13.2 Enums, entities and database
 ```csharp
 enum FiscalStatus  { ..., Queued, Skipped, NeedsReview }                       // append at the end
-enum FiscalDocType { NormalSale, ..., Cancellation }
+enum FiscalDocType { NormalSale, NormalRefund, Cancellation, DebitNote, CreditNote }
 public enum EmailStatus { Pending = 0, Sent = 1, Failed = 2, GaveUp = 3, Skipped = 4, NoAddress = 5 }
 
 // FiscalInvoice
 public DateTime? NextAttemptAt { get; set; }
-public string?   ErrorCode     { get; set; }   // MAPPING | SDC_REJECTED | UNEXPECTED | CANCELLED_BEFORE_SEND | MANUAL_SKIP
+public string?   ErrorCode     { get; set; }   // MAPPING | SDC_REJECTED | UNEXPECTED | CANCELLED_BEFORE_SEND | NO_BASE_INVOICE | MANUAL_SKIP
 // EmailOutbox
 public string? OverrideToAddress { get; set; }
 ```
@@ -457,48 +491,20 @@ psql -d <fiscal db> -f Sql/01_admin_tables.sql      # AppSetting, AuditLog, Emai
 ```
 The migration creates `FiscalInvoices.NextAttemptAt` / `ErrorCode`, the indexes and `EmailOutbox`. If the schema is maintained by script instead, apply the equivalent DDL.
 
+**SAP refund entities.** Add `Orin` and `Rin1` (`Models/SapRefundEntities.cs`) and register them in `SapDbContext`, copying property types from the matching `Oinv` / `Inv1` columns:
+```csharp
+public virtual DbSet<Orin> Orin { get; set; }
+public virtual DbSet<Rin1> Rin1 { get; set; }
+
+modelBuilder.Entity<Orin>(e => { e.ToTable("ORIN"); e.HasKey(x => x.DocEntry); });
+modelBuilder.Entity<Rin1>(e => { e.ToTable("RIN1"); e.HasKey(x => new { x.DocEntry, x.LineNum }); });
+```
+Add `public bool RefundsEnabled { get; set; } = false;` to `AutoPushOptions`. No database migration is needed for refunds: they reuse the existing `FiscalInvoices` columns.
+
 ### 13.3 `FiscalisationService` changes
 - `SendAsync`: catch `SdcException` and set `Failed` (the SDC answered and refused); a transport or parse error must leave the row `Pending` with `ErrorMessage = "Unconfirmed: ..."`, so recovery checks the SDC before anything is resent. Auto-push retries only `Failed`.
+- Refunds: `BuildCancellationRequestAsync`, `SendCancellationAsync` and `SubmitCancellationAsync` are removed and replaced by `SubmitRefundAsync(FiscalInvoice)`, which maps the SAP document through `InvoiceMapper`, looks up the signed original, sets `ReferentDocumentNumber` and sends through the normal `SendAsync`. See 7.4 and `Known_bugs.md` (`KB-01`).
 - `RecoverPendingAsync`, `NotFound` branch: set `row.NextAttemptAt = DateTime.UtcNow;` so auto-push resends it.
-- Add `SubmitCancellationAsync(FiscalInvoice cancel)` (public, next to `SubmitSaleAsync`).
-- Add `RecoverOneAsync` (used by the admin "re-check"). It must be in this class because it shares the static `SdcLock`:
-
-```csharp
-public async Task<(FiscalInvoice? Row, string Outcome)> RecoverOneAsync(long id, CancellationToken ct)
-{
-    var row = await _db.FiscalInvoices.FirstOrDefaultAsync(f => f.Id == id && f.Status == FiscalStatus.Pending, ct);
-    if (row is null) return (null, "NotPending");
-
-    await SdcLock.WaitAsync(ct);
-    try
-    {
-        var (status, body) = await _sdc.LookupAsync(row.RequestId);
-        if (status == SdcLookup.Unavailable) return (row, "Unavailable");
-
-        if (status == SdcLookup.Found)
-        {
-            try { ApplyResponse(row, body!); }
-            catch (Exception ex)
-            {
-                row.ErrorMessage = "Recovery could not read SDC response: " + ex.Message;
-                row.ResponseJson = body;
-                row.Status = FiscalStatus.NeedsReview;     // may be signed: a human must look
-            }
-        }
-        else // NotFound: the SDC never received it
-        {
-            row.Status = FiscalStatus.Failed;
-            row.ErrorMessage = "Recovered: SDC has no record of this RequestId. Safe to resend.";
-            if (row.DocType == FiscalDocType.NormalSale) row.NextAttemptAt = DateTime.UtcNow;
-        }
-        row.UpdatedAt = DateTime.UtcNow;
-        await _db.SaveChangesAsync(ct);
-        return (row, row.Status.ToString());
-    }
-    catch (DbUpdateConcurrencyException) { _db.Entry(row).State = EntityState.Detached; return (row, "Conflict"); }
-    finally { SdcLock.Release(); }
-}
-```
 
 ### 13.4 Worker heartbeat and pause
 In `AutoPushWorker` and `InvoiceEmailWorker`, inside the `try`, right after `using var scope = ...` (use `"email"` and `EmailPaused` in the email worker):
@@ -689,8 +695,7 @@ Keep `proxy_read_timeout` **longer than the app's SDC HttpClient timeout**; othe
 curl -i https://fiscal.example.com/api/fiscal/invoices/EMA/0                                   # 401 (no key)
 curl -i -H "X-Api-Key: <ema key>" https://fiscal.example.com/api/fiscal/invoices/EMA/0         # 404
 curl -i -H "X-Api-Key: <ema key>" https://fiscal.example.com/api/fiscal/invoices/MACMOBILE/0   # 403
-curl -k -X POST https://fiscal.example.com/api/admin/auth/login -H "Content-Type: application/json" \
-     -d '{"username":"<ad user>","password":"<password>"}'                                     # 200 + token
+curl -k -X POST https://fiscal.example.com/api/admin/auth/login -H "Content-Type: application/json"      -d '{"username":"<ad user>","password":"<password>"}'                                     # 200 + token
 curl -k https://fiscal.example.com/api/admin/dashboard -H "Authorization: Bearer <token>"       # 200
 ```
 
@@ -708,7 +713,8 @@ Every change ends with `sudo systemctl restart ers-fiscal`. **Add:** add the nex
 5. Enable `Email` with `RedirectAllTo` set to your own address. Check the message in Gmail, Outlook and on a phone. Rows sent in test mode are marked `Sent`: before real sending use a fresh `StartFromDate` or resend those rows from the UI.
 6. Switch to the production SDC (`Sdc:BaseUrl`, `Sdc:Pin`, `TaxLabels`) and repeat step 4 with one real invoice.
 7. Clear `Email:RedirectAllTo` to start emailing customers.
-8. Confirm the release conditions in section 20 are met.
+8. Refunds stay off (`AutoPush:RefundsEnabled=false`) in production until acceptance tests 14 to 18 have passed against the sandbox, ERS has confirmed the open points in KB-01, and `InvoiceRefundEmail.html` has been checked in a mail client.
+9. Confirm the release conditions in section 20 are met.
 
 ---
 
@@ -723,6 +729,10 @@ Every change ends with `sudo systemctl restart ers-fiscal`. **Add:** add the nex
 | `NeedsReview`, `MAPPING` | Bad SAP data (e.g. missing tax label) | Fix in SAP, then Retry |
 | `NeedsReview`, `SDC_REJECTED` | The SDC refused it repeatedly | Read the error, correct the cause, Retry |
 | `NeedsReview` with an unreadable SDC response | The SDC has a record; it may be signed | Check manually. Retry and Skip are disabled on purpose |
+| `Skipped`, `NO_BASE_INVOICE` | A credit memo that is not linked to any A/R invoice, so there is nothing to refund in ERS | Nothing to do. If accounting needs a fiscal document for it, create it by hand in the ERS portal |
+| `NeedsReview`, refund, "not based on one single A/R invoice" | Credit memo lines come from different invoices, or only some lines from an invoice | Decide with accounting; refund by hand in ERS if needed |
+| `NeedsReview`, refund, "cancelled but also has a credit memo" | Refunding both would refund twice | Decide with accounting which refund stands |
+| A credit memo has no refund row at all | Its invoice is not `Signed` (yet), the credit memo is older than `CancellationLookbackDays`, or `RefundsEnabled` is false | Check the invoice row; see KB-20 |
 | Email `NoAddress` | No address in SAP | Enter an address and send, or wait for MasterData (re-checked every 4 h) |
 | Email `GaveUp` | Max attempts reached | Read the error (Graph permissions, mailbox, address), then Resend |
 | Email `Skipped` | Invoice was cancelled | Nothing to do |
@@ -751,6 +761,11 @@ Run against the DevSDC and a test mailbox.
 | 11 | Resend a `Sent` email without and with `confirmSent` | 409 with the previous send details; queued |
 | 12 | Retry a `NeedsReview` row caused by a missing tax label after fixing SAP | Back to `Queued`, then `Signed` |
 | 13 | Review the audit log after tests 7, 9, 11, 12 | One entry each, with user, time and before-state |
+| 14 | With `RefundsEnabled=true`, post a partial credit memo (one line) against a signed invoice | `CM-<DocEntry>` row, `Signed`; the receipt is an `NR` referencing the invoice's SDC number and totals only the credited line |
+| 15 | Cancel a signed invoice in SAP | `CXL-<DocEntry>` row, `Signed`, full amount refunded; the original invoice email is not resent |
+| 16 | Post a credit memo that is not copied from any invoice | `Skipped`, `NO_BASE_INVOICE`; nothing sent; not counted as a failure |
+| 17 | Post a credit memo against an invoice that is not signed yet, then let the invoice sign | No refund row until the invoice is `Signed`; then `CM-` row is queued and sent |
+| 18 | Refund email with `RedirectAllTo` set | Arrives only at that address with the `[TEST for ...]` prefix, refund wording, amber accent, original invoice and reason shown |
 
 ---
 
@@ -768,8 +783,9 @@ Run against the DevSDC and a test mailbox.
 
 ## 19. Not covered yet
 
-- Refunds, credit notes, debit notes and B2B invoices.
-- Final scope of cancellations of fiscalised invoices (see section 20).
+- Debit notes and a dedicated credit-note document type (the SDC rejects `Cancellation`, `DebitNote` and `CreditNote` `invoiceType` values with `2805`; refunds use `Normal` + `Refund`).
+- Confirmation from ERS of the refund rules (payment type, `referentDocumentDT`, refund limits, treatment of cancelled invoices): see `Known_bugs.md` (KB-01, KB-18).
+- Refunds in the admin UI: retry and skip for refund rows (KB-19), and handling of a credit memo cancelled after its refund was signed (KB-21).
 - Rate limiting on the API.
 - Confirmed SDC lookup for Pending recovery (see section 6).
 - Offline invoicing. ERS likely does not allow invoices without an SDC; this is a business decision.

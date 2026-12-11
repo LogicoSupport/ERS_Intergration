@@ -30,7 +30,7 @@ namespace ERS_Intergration.Services
         private static DateTime Backoff(int attempts) =>
             DateTime.UtcNow.AddMinutes(BackoffMinutes[Math.Min(Math.Max(attempts, 1) - 1, BackoffMinutes.Length - 1)]);
 
-        /// <summary>Every Signed sale (EMA) on/after StartFromDate gets exactly one outbox row.</summary>
+        /// <summary>Every Signed sale or refund (EMA) on/after StartFromDate gets exactly one outbox row.</summary>
         public async Task<int> EnqueueSignedAsync(CancellationToken ct)
         {
             var start = new DateTimeOffset(_autoPush.StartFromDate!.Value.Date, TimeSpan.FromHours(2)).ToUniversalTime();
@@ -44,14 +44,15 @@ namespace ERS_Intergration.Services
             }
 
             var refs = await _db.FiscalInvoices.AsNoTracking()
-                .Where(f => f.SourceSystem == Sys && f.DocType == FiscalDocType.NormalSale
+                .Where(f => f.SourceSystem == Sys
+                         && (f.DocType == FiscalDocType.NormalSale || f.DocType == FiscalDocType.NormalRefund)
                          && f.Status == FiscalStatus.Signed && f.SdcDateTime >= start
                          && !_db.EmailOutbox.Any(e => e.SourceSystem == f.SourceSystem
                                                    && e.SourceReference == f.SourceReference
                                                    && e.DocType == f.DocType))
                 .OrderBy(f => f.SdcDateTime)
                 .Take(take)
-                .Select(f => f.SourceReference)
+                .Select(f => new { f.SourceReference, f.DocType })
                 .ToListAsync(ct);
             if (refs.Count == 0) return 0;
 
@@ -60,8 +61,8 @@ namespace ERS_Intergration.Services
                 _db.EmailOutbox.Add(new EmailOutbox
                 {
                     SourceSystem = Sys,
-                    SourceReference = r,
-                    DocType = FiscalDocType.NormalSale,
+                    SourceReference = r.SourceReference,
+                    DocType = r.DocType,
                     Status = EmailStatus.Pending,
                     NextAttemptAt = now,
                     CreatedAt = now
@@ -118,29 +119,42 @@ namespace ERS_Intergration.Services
             if (f.Status != FiscalStatus.Signed)
                 throw new InvalidOperationException("Invoice is not signed yet.");
 
-            var docEntry = int.Parse(f.SourceReference);
-            var cancelledInSap = await _sap.Oinv.AsNoTracking()
-                .AnyAsync(i => i.DocEntry == docEntry && i.Canceled != "N", ct);
-            var hasCancelRow = await _db.FiscalInvoices.AsNoTracking()
-                .AnyAsync(x => x.SourceSystem == f.SourceSystem
-                            && x.SourceReference == f.SourceReference
-                            && x.DocType == FiscalDocType.Cancellation, ct);
-
-            if (cancelledInSap || hasCancelRow)
+            // A refund email goes to the customer of the invoice it refunds; a sale email is skipped if the invoice was cancelled later.
+            var isRefund = f.DocType == FiscalDocType.NormalRefund;
+            RefundEmailInfo? refund = null;
+            int docEntry;
+            if (isRefund)
             {
-                e.Status = EmailStatus.Skipped;
-                e.LastError = "Invoice was cancelled after signing; email not sent.";
-                await _db.SaveChangesAsync(ct);
-                return false;
+                refund = await ResolveRefundInfoAsync(f, ct);
+                docEntry = refund.BaseDocEntry;
+            }
+            else
+            {
+                docEntry = int.Parse(f.SourceReference);
+                var cxlRef = "CXL-" + f.SourceReference;
+                var cancelledInSap = await _sap.Oinv.AsNoTracking()
+                    .AnyAsync(i => i.DocEntry == docEntry && i.Canceled != "N", ct);
+                var hasCancelRow = await _db.FiscalInvoices.AsNoTracking()
+                    .AnyAsync(x => x.SourceSystem == f.SourceSystem
+                                && x.SourceReference == cxlRef
+                                && x.DocType == FiscalDocType.NormalRefund, ct);
+
+                if (cancelledInSap || hasCancelRow)
+                {
+                    e.Status = EmailStatus.Skipped;
+                    e.LastError = "Invoice was cancelled after signing; email not sent.";
+                    await _db.SaveChangesAsync(ct);
+                    return false;
+                }
             }
 
-            var (customerName, addresses) = await ResolveRecipientAsync(f, ct);
+            var (customerName, addresses) = await ResolveRecipientAsync(docEntry, ct);
             var testMode = !string.IsNullOrWhiteSpace(_opt.RedirectAllTo);
             // Live mode still refuses to send without a customer address; test mode goes to RedirectAllTo regardless.
             if (addresses.Count == 0 && !testMode)
                 throw new InvalidOperationException("No valid customer email address on file in SAP.");
 
-            var mail = _renderer.Render(f, customerName);
+            var mail = _renderer.Render(f, customerName, refund);
             IReadOnlyList<string> to = addresses;
 
             if (testMode)
@@ -163,10 +177,44 @@ namespace ERS_Intergration.Services
             return true;
         }
 
-        private async Task<(string Name, List<string> Addresses)> ResolveRecipientAsync(FiscalInvoice f, CancellationToken ct)
+        /// <summary>Works out which invoice a refund belongs to, its SDC number, and why it was refunded.</summary>
+        private async Task<RefundEmailInfo> ResolveRefundInfoAsync(FiscalInvoice f, CancellationToken ct)
         {
-            var docEntry = int.Parse(f.SourceReference);
+            var sapEntry = f.SapDocEntry ?? throw new InvalidOperationException("Refund row has no SAP document entry.");
 
+            int baseEntry;
+            string reason;
+            if (f.SapObjType == 14)   // A/R credit memo
+            {
+                var lines = await _sap.Rin1.AsNoTracking()
+                    .Where(l => l.DocEntry == sapEntry)
+                    .Select(l => new { l.BaseType, l.BaseEntry })
+                    .ToListAsync(ct);
+                baseEntry = InvoiceMapper.SingleInvoiceBase(lines.Select(l => (l.BaseType, l.BaseEntry)))
+                    ?? throw new InvalidOperationException("Credit memo is not based on one single invoice.");
+                reason = "a credit was raised for all or part of it";
+            }
+            else                      // invoice cancelled in SAP
+            {
+                baseEntry = sapEntry;
+                reason = "the invoice was cancelled";
+            }
+
+            var baseRef = baseEntry.ToString();
+            var original = await _db.FiscalInvoices.AsNoTracking().FirstOrDefaultAsync(x =>
+                    x.SourceSystem == f.SourceSystem && x.SourceReference == baseRef
+                    && x.DocType == FiscalDocType.NormalSale && x.Status == FiscalStatus.Signed, ct)
+                ?? throw new InvalidOperationException($"Signed original invoice {baseRef} not found for this refund.");
+
+            var docNum = Convert.ToString(await _sap.Oinv.AsNoTracking()
+                .Where(i => i.DocEntry == baseEntry).Select(i => i.DocNum).FirstOrDefaultAsync(ct));
+            if (string.IsNullOrEmpty(docNum) || docNum == "0") docNum = baseRef;
+
+            return new RefundEmailInfo(baseEntry, docNum, original.SdcInvoiceNumber ?? "", reason);
+        }
+
+        private async Task<(string Name, List<string> Addresses)> ResolveRecipientAsync(int docEntry, CancellationToken ct)
+        {
             var inv = await _sap.Oinv.AsNoTracking()
                 .Where(i => i.DocEntry == docEntry)
                 .Select(i => new { i.CardName, i.Email })

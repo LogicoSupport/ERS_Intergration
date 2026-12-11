@@ -29,6 +29,7 @@ namespace ERS_Intergration.Models
         /// <summary>Stop the current sweep after this many SDC-side failures in a row (SDC probably down).</summary>
         public int MaxConsecutiveFailures { get; set; } = 5;
         public int TestLimit { get; set; } = 0;   // 0 = no limit
+        public bool RefundsEnabled { get; set; } = false;
     }
 
     public class EmailOptions
